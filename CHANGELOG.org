@@ -1,7 +1,7 @@
 * Changelog
 
 ** 0.2.0
-Update from 0.1: everything in your =init.lisp= works as before.
+Update from 0.1: everything in your =init.lisp= works as before. In the chat, =C-a= goes to the start of the message, and a message sent while the agent works waits instead of being refused.
 
 Security, all of it also in 0.1:
 - A symbolic link to a file that does not exist let the agent write outside the project, or in =.git/hooks=, without a question.

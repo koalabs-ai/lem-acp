@@ -131,7 +131,8 @@ Lem has FIND-ROOT, but without a project it gives a folder just below the home."
                 ((string/= "" text)
                  (send-prompt session text (shiftf (session-draft-blocks session) '()))
                  (lem/common/history:add-history (session-history session) text)
-                 (set-input session "")))))))
+                 (set-input session "")
+                 (forget-undo (session-buffer session))))))))
 
 (define-command acp-beginning-of-line () ()
   "Go to the start of the line, or of the message on its first line."

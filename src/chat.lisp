@@ -90,20 +90,26 @@ Lem has WITH-INHIBIT-UNDO for this, but it counts from the end of what is insert
 Undo must not touch that part, and must still find the text of the user after it."
   (let ((*inhibit-read-only* t)
         (session (buffer-session buffer)))
-    (cond ((not (buffer-enable-undo-p buffer))
-           (funcall function))
-          ((point= (session-input-point session) (buffer-end-point buffer))
-           ;; Nothing is written, so there is nothing to undo. Much faster.
-           (buffer-disable-undo buffer)
-           (unwind-protect (funcall function)
-             (buffer-enable-undo buffer)))
-          (t
-           (let ((before (position-at-point (session-input-point session))))
-             (setf (lem/buffer/internal::buffer-%enable-undo-p buffer) nil)
-             (unwind-protect (funcall function)
-               (buffer-enable-undo buffer)
-               (move-undo buffer (- (position-at-point (session-input-point session))
-                                    before))))))))
+    (if (not (buffer-enable-undo-p buffer))
+        (funcall function)
+        (let ((before (when (undo-p buffer)
+                        (position-at-point (session-input-point session)))))
+          (setf (lem/buffer/internal::buffer-%enable-undo-p buffer) nil)
+          (unwind-protect (funcall function)
+            (buffer-enable-undo buffer)
+            (when before
+              (move-undo buffer (- (position-at-point (session-input-point session))
+                                   before))))))))
+
+(defun undo-p (buffer)
+  "True when there is something to undo or redo in BUFFER."
+  (flet ((editp (edit) (not (eq edit :separator))))
+    (or (some #'editp (lem/buffer/internal::buffer-edit-history buffer))
+        (some #'editp (lem/buffer/internal::buffer-redo-stack buffer)))))
+
+(defun forget-undo (buffer)
+  (buffer-disable-undo buffer)
+  (buffer-enable-undo buffer))
 
 (defmacro as-agent ((buffer) &body body)
   `(call-as-agent ,buffer (lambda () ,@body)))
@@ -607,6 +613,11 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
 
 (defun do-request (session id method params)
   (cond
+    ((session-muted-p session)
+     (if (equal method "session/request_permission")
+         (respond (session-agent session) id
+                  (object "outcome" (object "outcome" "cancelled")))
+         (error "The user stopped this")))
     ((equal method "session/request_permission")
      (ask-permission session id params))
     ((equal method "fs/read_text_file")
@@ -799,9 +810,12 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
 (defun end-session (session note &optional (attribute 'dim-attribute))
   "Close SESSION and leave everything in its place. The buffer stays, to read it."
   (when (session-open-p session)
-    ;; First, because cancelling a question can start something.
-    (close-session session)
+    ;; Closed first, because cancelling a question can start something. The agent
+    ;; stops later, so that it gets the answers.
+    (setf (session-state session) :closed)
     (cancel-questions session)
+    (when (session-agent session)
+      (stop-agent (session-agent session)))
     (mark-unfinished-tools session "stopped")
     (add-note session note attribute)
     (return-waiting session)))
@@ -1027,7 +1041,7 @@ START opens a new conversation or an old one, when the agent is ready."
       (setf (session-waiting session) '())
       (when blocks
         (alexandria:appendf (session-draft-blocks session) blocks)
-        (add-note session "The selected text goes with your next message."))
+        (add-note session "The selected text goes with your next message. C-c C-c drops it."))
       (set-input session (format nil "~{~A~^~%~}" texts)))))
 
 (defun send-now (session text blocks)
@@ -1077,6 +1091,10 @@ START opens a new conversation or an old one, when the agent is ready."
 
 (defun cancel-turn (session)
   "Ask the agent to stop. The second time, stop waiting for it."
+  (when (and (session-draft-blocks session) (eq :ready (session-state session)))
+    (setf (session-draft-blocks session) '())
+    (add-note session "The selected text will not be sent.")
+    (return-from cancel-turn))
   (when (member (session-state session) '(:ready :closed))
     (editor-error "~A is not working" (session-name session)))
   (return-waiting session)

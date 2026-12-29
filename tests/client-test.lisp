@@ -149,3 +149,9 @@
     (ok (member agent (running-agents)))
     (stop-agents-now (list agent))
     (ok (wait-until (lambda () (not (member agent (running-agents))))))))
+
+(deftest an-agent-that-leaves-a-noisy-program-running
+  (let ((exit nil))
+    (start-agent '("sh" "-c" "(for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo hi; sleep 0.5; done) & exit 3")
+                 :on-exit (lambda (code) (setf exit (list code))))
+    (ok (wait-until (lambda () exit) 6))))

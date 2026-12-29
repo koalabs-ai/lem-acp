@@ -325,6 +325,9 @@
     (ok (search "stopping" (lem-acp::status-text session)))
     (lem-acp::cancel-turn session)
     (ok (funcall (state-p session :ready)))
+    (testing "it cannot ask or write any more"
+      (ask-about session 1 "ls")
+      (ok (null (lem-acp::session-questions session))))
     (testing "its late answer does not end the next turn"
       (say session "hello")
       (ok (shows-p session "Hello there")))))
@@ -624,8 +627,27 @@
         (ok (shows-p session "Something from the agent"))
         (lem:buffer-undo point)
         (ok (shows-p session "Something from the agent")))
+      (testing "also when nothing is left of it"
+        (lem-acp::set-input session "")
+        (lem-acp::forget-undo buffer)
+        (lem:insert-string point "draft")
+        (lem:buffer-undo-boundary buffer)
+        (lem:delete-character point -5)
+        (lem-acp::add-note session "More from the agent")
+        (lem:buffer-undo point)
+        (ok (equal "draft" (lem-acp::input-string session))))
       (testing "a message does not go while there is a question"
         (lem-acp::set-input session "y")
         (ask-about session 1 "ls")
         (ok (signals (press session 'acp-return)))
         (ok (equal "y" (lem-acp::input-string session)))))))
+
+(deftest selected-text-that-is-not-wanted
+  (with-session (session)
+    (lem-acp::send-prompt session "slow")
+    (lem-acp::send-prompt session "later" (list (object "type" "text" "text" "code")))
+    (lem-acp::cancel-turn session)
+    (run-events (state-p session :ready))
+    (ok (lem-acp::session-draft-blocks session))
+    (lem-acp::cancel-turn session)
+    (ok (null (lem-acp::session-draft-blocks session)))))

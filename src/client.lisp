@@ -323,7 +323,8 @@ another program running."
   (bt2:with-lock-held (*running-lock*)
     (setf *running* (remove agent *running*)))
   (let ((end (get-internal-real-time)))
-    (loop :until (or (agent-closed-p agent)
+    (loop :repeat 40 ; what it left running may never be quiet
+          :until (or (agent-closed-p agent)
                      (< internal-time-units-per-second
                         (- (get-internal-real-time) (max end (agent-last-heard agent)))))
           :do (sleep 0.1)))
