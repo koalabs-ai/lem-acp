@@ -1,0 +1,21 @@
+* Contributing
+
+The most useful reports now are about agents that we have not tried: which one, its version, and what happened. Attach what =C-c C-l= shows, after removing anything private.
+
+** Changes
+1. Add a case to =tests/chat-test.lisp= or =tests/client-test.lisp=. If the agent has to do something new, teach it to =tests/fake-agent.lisp=.
+2. Run the tests, from a checkout of Lem after =qlot install=:
+   #+begin_src sh
+   sbcl --dynamic-space-size 4GiB --non-interactive --load .qlot/setup.lisp --load /path/to/lem-acp/tests/run.lisp
+   #+end_src
+3. If the change is visible, record the animations again: =python3 demo/record.py= (needs tmux, ffmpeg, Pillow and JetBrains Mono).
+
+** Rules
+- It has to work on Lem 2.3.0 and on the development version. GitHub runs both.
+- No new libraries, unless Lem already has them.
+- =src/client.lisp= does not use Lem.
+- Do not define names that Lem exports: it would change the editor. A test checks it.
+- Write from the [[https://agentclientprotocol.com][protocol's documentation]]. Do not copy code with another license, such as the Emacs packages (GPL).
+
+** Security
+If an agent can read or write a file through the editor without the question that should appear, do not open a public issue. Use "Report a vulnerability" in the Security tab.

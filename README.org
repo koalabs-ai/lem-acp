@@ -1,0 +1,130 @@
+* lem-acp
+Chat with coding agents inside [[https://github.com/lem-project/lem][Lem]], the editor written in Common Lisp.
+
+It speaks the [[https://agentclientprotocol.com][Agent Client Protocol]] (ACP), so one package works with any agent that does too: Claude, OpenCode, Gemini, Codex, Goose, Kimi and [[https://agentclientprotocol.com/get-started/agents][others]].
+
+#+begin_quote
+Version 0.1, new and lightly used. Please report what breaks.
+#+end_quote
+
+[[file:demo/out/edit-dark.gif]]
+
+** What it does
+- Streams the answer into a buffer while you keep typing the next message.
+- Shows each tool call, with a diff of every edit.
+- Shows the whole command or change when the agent asks for permission.
+- Gives the agent the text of your open buffers, saved or not, and updates them when it writes.
+- Asks before the agent uses the editor to read or write outside the project, or to write files such as =.git/= and agent settings.
+
+An agent is a program with your own permissions. The last point covers what it does /through the editor/; what it does by itself depends on the agent and its mode.
+
+*** Ask about a piece of code
+Select it, then =M-x acp-send-region=.
+
+[[file:demo/out/ask-dark.gif]]
+
+*** Say no
+Git hooks and agent settings can run commands or change permissions, so writing them through the editor always asks first.
+
+[[file:demo/out/protect-dark.gif]]
+
+The agent in these recordings is a script, so that anyone can make them again (=python3 demo/record.py=). Everything else is real.
+
+** Install
+You need Lem 2.3.0 or later and at least one agent in your =PATH=.
+
+*Development version of Lem.* It has a package manager. Add this to =init.lisp= and restart:
+
+#+begin_src lisp
+(lem-extension-manager:lem-use-package "lem-acp"
+  :source (:type :git :url "https://github.com/koalabs-ai/lem-acp"))
+#+end_src
+
+*Lem 2.3.0.* Get the code:
+
+#+begin_src sh
+git clone https://github.com/koalabs-ai/lem-acp ~/.config/lem/lem-acp
+#+end_src
+
+and add this to =init.lisp=:
+
+#+begin_src lisp
+(asdf:load-asd (merge-pathnames "lem-acp/lem-acp.asd" (lem-home)))
+(asdf:load-system :lem-acp)
+#+end_src
+
+=init.lisp= is in =~/.config/lem/=, or in =~/.lem/= if you have that folder.
+
+** Use
+=M-x acp= starts a conversation about the current project.
+
+| Key               |                                                          |
+|-------------------+----------------------------------------------------------|
+| =Return=          | Send the message, or press the button under the cursor   |
+| =M-Return=, =C-j= | New line                                                 |
+| =C-c C-a=         | Answer the agent's question (also =Return= with no text) |
+| =C-c C-c=         | Stop the agent                                           |
+| =C-c C-o=         | Change the agent's mode                                  |
+| =C-c /=           | Insert one of the agent's commands                       |
+| =M-p=, =M-n=      | Previous and next message                                |
+| =C-c C-l=         | Show the agent's log                                     |
+| =C-c C-q=         | End the conversation                                     |
+
+=M-x acp-send-region= asks about the selected text, from any buffer.
+
+** Configure
+Nothing here is required. Everything goes in =init.lisp=, after the installation. A complete file to copy from: [[file:examples/init.lisp][examples/init.lisp]].
+
+Keys to start from anywhere (lem-acp takes none by itself):
+
+#+begin_src lisp
+(define-key *global-keymap* "C-c a" 'lem-acp:acp)
+(define-key *global-keymap* "C-c r" 'lem-acp:acp-send-region)
+#+end_src
+
+Return makes a new line, and =C-c Return= sends:
+
+#+begin_src lisp
+(define-key lem-acp:*acp-mode-keymap* "Return" 'lem-acp:acp-newline)
+(define-key lem-acp:*acp-mode-keymap* "C-c Return" 'lem-acp:acp-return)
+#+end_src
+
+Another agent, or the same one with another account:
+
+#+begin_src lisp
+(push '("my-agent" "my-agent-program" "--acp") lem-acp:*agents*)
+(push '("claude (work)" "env" "CLAUDE_CONFIG_DIR=/home/me/.claude-work" "claude-agent-acp")
+      lem-acp:*agents*)
+#+end_src
+
+| Variable                    | Default                    |                                                                                      |
+|-----------------------------+----------------------------+--------------------------------------------------------------------------------------|
+| =lem-acp:*agents*=          | the six below              | Agents to offer: =(name program argument...)=. With a single one, it starts directly |
+| =lem-acp:*tool-lines*=      | 6                          | Lines of a tool call before the rest is folded                                       |
+| =lem-acp:*diff-context*=    | 2                          | Unchanged lines around a change                                                      |
+| =lem-acp:*protected-names*= | =.git=, =.claude=, =.envrc=... | Files and folders that always ask before being written                               |
+
+** Agents
+=M-x acp= offers the agents that are installed.
+
+| Agent                                                                                    | Tried with 0.1               |
+|------------------------------------------------------------------------------------------+------------------------------|
+| OpenCode (=opencode acp=)                                                                | yes                          |
+| Claude ([[https://github.com/agentclientprotocol/claude-agent-acp][=claude-agent-acp=]]) | yes                          |
+| Codex, Gemini, Goose, Kimi                                                               | not yet; tell us how it goes |
+
+*** Accounts and keys
+lem-acp has no accounts and does not ask for, read or store any key. It starts the agent's own program, in the project's folder and with the environment of Lem, and that program uses its own login and configuration.
+
+- Log in once from a terminal, the way each agent explains (for example =opencode auth login=). If an agent says that it needs a login, do that and start a new conversation.
+- The model, MCP servers and permissions also come from the agent's configuration.
+- An agent that takes its key from an environment variable only sees it if Lem does. Opened from a desktop menu, Lem may not have the variables of your shell.
+
+** Not there yet
+Resuming an old conversation, choosing the model or adding MCP servers from the chat, images, and terminals inside the chat.
+
+** Development
+See [[file:CONTRIBUTING.org][CONTRIBUTING.org]]. =src/client.lisp= is the protocol and does not need Lem; =chat.lisp= is the buffer, =files.lisp= the access to files and =commands.lisp= the keys. The tests use a scripted agent: no account, no network.
+
+** License
+MIT

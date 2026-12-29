@@ -1,0 +1,11 @@
+* Changelog
+
+** 0.1.0
+First version.
+
+- Chat with any agent that speaks ACP, in a buffer below your code.
+- Tool calls with diffs, permissions, plans, modes and slash commands.
+- The agent reads your unsaved buffers, and what it writes appears in them.
+- It asks before reading or writing outside the project, and before writing protected files.
+- =M-x acp-send-region= asks about the selected text.
+- Tested on Lem 2.3.0 and the development version.

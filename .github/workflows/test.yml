@@ -1,0 +1,42 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 12 * * 1" # Lem changes often: test against it every week
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        lem: ["v2.3.0", "main"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: lem-acp
+      - uses: actions/checkout@v4
+        with:
+          repository: lem-project/lem
+          ref: ${{ matrix.lem }}
+          path: lem
+      - name: Install SBCL and qlot
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sbcl libffi-dev libncurses-dev
+          curl -fsSL https://qlot.tech/installer | sh
+          echo "$HOME/.qlot/bin" >> "$GITHUB_PATH"
+      - name: Install the libraries of Lem
+        working-directory: lem
+        run: qlot install
+      - name: Test
+        working-directory: lem
+        run: >
+          sbcl --dynamic-space-size 4GiB --noinform --non-interactive
+          --load .qlot/setup.lisp --load ../lem-acp/tests/run.lisp

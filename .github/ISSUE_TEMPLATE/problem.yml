@@ -1,0 +1,18 @@
+name: Something does not work
+description: A problem with lem-acp or with an agent
+body:
+  - type: input
+    id: agent
+    attributes: {label: Agent and its version, placeholder: opencode 1.2.3}
+    validations: {required: true}
+  - type: input
+    id: lem
+    attributes: {label: Version of Lem, and terminal or window, placeholder: 2.3.0 in the terminal}
+    validations: {required: true}
+  - type: textarea
+    id: what
+    attributes: {label: What you did and what happened}
+    validations: {required: true}
+  - type: textarea
+    id: log
+    attributes: {label: "The agent's log (C-c C-l in the chat)", description: Remove keys and private text first., render: text}
