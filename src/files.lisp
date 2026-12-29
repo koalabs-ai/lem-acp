@@ -79,8 +79,13 @@ NIL when PATH is relative or goes up with '..'."
                       (length text))))
         (subseq text start end))))
 
+(define-condition file-does-not-exist (error) ())
+
 (defun read-text (path &optional line limit)
   (let ((buffer (buffer-of-file path)))
+    ;; Agents read before they create a file, and need to know that it is not there.
+    (unless (or buffer (probe-file (uiop:parse-native-namestring path)))
+      (error 'file-does-not-exist))
     (slice-lines (if buffer
                      (buffer-text buffer)
                      (uiop:read-file-string (uiop:parse-native-namestring path)

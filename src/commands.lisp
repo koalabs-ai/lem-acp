@@ -12,6 +12,10 @@
   "The agents M-x acp offers: (name program argument...).
 Only the ones that are installed are shown.")
 
+(defvar *options* '()
+  "Settings for new conversations: ((agent (option . value)...)...).
+For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the names.")
+
 (define-major-mode acp-mode ()
     (:name "ACP"
      :keymap *acp-mode-keymap*)
@@ -28,6 +32,7 @@ Only the ones that are installed are shown.")
 (define-key *acp-mode-keymap* "C-c C-c" 'acp-cancel)
 (define-key *acp-mode-keymap* "C-c C-a" 'acp-answer)
 (define-key *acp-mode-keymap* "C-c C-o" 'acp-set-mode)
+(define-key *acp-mode-keymap* "C-c C-s" 'acp-set-option)
 (define-key *acp-mode-keymap* "C-c /" 'acp-insert-command)
 (define-key *acp-mode-keymap* "C-c C-l" 'acp-show-log)
 (define-key *acp-mode-keymap* "C-c C-q" 'acp-quit)
@@ -45,17 +50,31 @@ Only the ones that are installed are shown.")
       (close-session session))))
 
 (defun close-all-sessions ()
-  (dolist (buffer (buffer-list))
-    (on-kill-buffer buffer)))
+  "Some agents go on when their input closes, so do not leave before they end."
+  (let ((sessions (open-sessions)))
+    (dolist (session sessions)
+      (setf (session-state session) :closed))
+    (stop-agents-now (remove nil (mapcar #'session-agent sessions)))))
 
 (add-hook *exit-editor-hook* 'close-all-sessions)
 
+(defun match-choice (input choices)
+  "The one of CHOICES that INPUT names: all of it, or a part that only one has."
+  (or (find input choices :test #'string=)
+      (find input choices :test #'string-equal)
+      (let ((found (remove-if-not (lambda (choice) (search input choice :test #'char-equal))
+                                  choices)))
+        (when (and (string/= "" input) found (null (rest found)))
+          (first found)))))
+
 (defun choose (prompt choices)
   "Let the user pick one of the strings CHOICES."
-  (prompt-for-string prompt
-                     :completion-function (lambda (input) (completion-strings input choices))
-                     :test-function (lambda (input) (member input choices :test #'string=))
-                     :history-symbol 'lem-acp))
+  (match-choice (prompt-for-string prompt
+                                   :completion-function (lambda (input)
+                                                          (completion-strings input choices))
+                                   :test-function (lambda (input) (match-choice input choices))
+                                   :history-symbol 'lem-acp)
+                choices))
 
 (defun installed-agents ()
   (remove-if-not (lambda (agent) (exist-program-p (second agent))) *agents*))
@@ -65,18 +84,25 @@ Only the ones that are installed are shown.")
     (uiop:native-namestring
      (or (lem-core/commands/project:find-root directory) directory))))
 
-(define-command acp () ()
-  "Start a conversation with a coding agent about the current project."
+(defun start-conversation (start)
   (let* ((directory (project-directory))
          (agents (or (installed-agents)
                      (editor-error "No agent is installed. See lem-acp:*agents*")))
          (name (if (rest agents)
                    (choose "Agent: " (mapcar #'first agents))
                    (first (first agents))))
-         (session (open-session name (rest (assoc name agents :test #'string=)) directory)))
+         (session (open-session name (rest (assoc name agents :test #'string=)) directory start)))
     (switch-to-window (pop-to-buffer (session-buffer session)))
     (acp-mode)
     (buffer-end (current-point))))
+
+(define-command acp () ()
+  "Start a conversation with a coding agent about the current project."
+  (start-conversation #'start-new))
+
+(define-command acp-resume () ()
+  "Continue an old conversation about the current project."
+  (start-conversation #'start-old))
 
 (define-command acp-return () ()
   "Send the message, or press the button under the cursor."
@@ -117,18 +143,54 @@ Only the ones that are installed are shown.")
         (answer session question (nth (1- number) options))
         (message "Not answered"))))
 
+(defun choose-entry (prompt entries id-key)
+  "Let the user pick one of ENTRIES, JSON objects with a name, and return its ID-KEY."
+  (let* ((names (mapcar (lambda (entry) (one-line (ref entry "name"))) entries))
+         (labels (loop :for entry :in entries
+                       :for name :in names
+                       :collect (if (< 1 (count name names :test #'string=))
+                                    (format nil "~A (~A)" name (ref entry id-key))
+                                    name))))
+    (ref (nth (position (choose prompt labels) labels :test #'string=) entries)
+         id-key)))
+
+(defun choose-value (session option)
+  (change-option session (ref option "id")
+                 (choose-entry (format nil "~A: " (one-line (ref option "name")))
+                               (option-values option)
+                               "value")))
+
+(defun need-ready (session)
+  (when (member (session-state session) '(:starting :closed))
+    (editor-error "The conversation is ~(~A~)" (session-state session))))
+
 (define-command acp-set-mode () ()
   "Change the mode of the agent, for example to ask before every edit."
   (let* ((session (current-session))
-         (modes (or (session-modes session)
-                    (editor-error "~A has no modes" (session-name session))))
-         (name (choose "Mode: " (mapcar (lambda (mode) (ref mode "name")) modes)))
-         (id (ref (find name modes :key (lambda (mode) (ref mode "name")) :test #'equal) "id")))
-    (set-mode (session-agent session) (session-id session) id
-              (lambda (result)
-                (declare (ignore result))
-                (setf (session-mode session) id))
-              (on-error session "The change of mode"))))
+         (option (option-of-category session "mode")))
+    (need-ready session)
+    (cond (option
+           (choose-value session option))
+          ((session-modes session)
+           (let ((id (choose-entry "Mode: " (session-modes session) "id")))
+             (set-mode (session-agent session) (session-id session) id
+                       (lambda (result)
+                         (declare (ignore result))
+                         (setf (session-mode session) id))
+                       (on-error session "The change of mode"))))
+          (t
+           (editor-error "~A has no modes" (session-name session))))))
+
+(define-command acp-set-option () ()
+  "Change a setting of the agent: the model, the effort and others that it offers."
+  (let* ((session (current-session))
+         (options (progn
+                    (need-ready session)
+                    (or (remove-if-not #'option-values (session-options session))
+                        (editor-error "~A has no settings to change here" (session-name session)))))
+         (id (choose-entry "Setting: " options "id")))
+    (choose-value session (find id options :key (lambda (option) (ref option "id"))
+                                           :test #'equal))))
 
 (define-command acp-insert-command () ()
   "Insert one of the slash commands of the agent."

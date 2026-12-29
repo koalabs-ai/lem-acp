@@ -4,13 +4,15 @@ Chat with coding agents inside [[https://github.com/lem-project/lem][Lem]], the 
 It speaks the [[https://agentclientprotocol.com][Agent Client Protocol]] (ACP), so one package works with any agent that does too: Claude, OpenCode, Gemini, Codex, Goose, Kimi and [[https://agentclientprotocol.com/get-started/agents][others]].
 
 #+begin_quote
-Version 0.1, new and lightly used. Please report what breaks.
+Version 0.2, new and lightly used. Please report what breaks.
 #+end_quote
 
 [[file:demo/out/edit-dark.gif]]
 
 ** What it does
 - Streams the answer into a buffer while you keep typing the next message.
+- Continues old conversations.
+- Changes the model, the effort and the mode, when the agent offers them.
 - Shows each tool call, with a diff of every edit.
 - Shows the whole command or change when the agent asks for permission.
 - Gives the agent the text of your open buffers, saved or not, and updates them when it writes.
@@ -56,19 +58,22 @@ and add this to =init.lisp=:
 =init.lisp= is in =~/.config/lem/=, or in =~/.lem/= if you have that folder.
 
 ** Use
-=M-x acp= starts a conversation about the current project.
+=M-x acp= starts a conversation about the current project. =M-x acp-resume= continues an old one: the agent keeps them, so you also see those that you had in its terminal program.
 
-| Key               |                                                          |
-|-------------------+----------------------------------------------------------|
-| =Return=          | Send the message, or press the button under the cursor   |
-| =M-Return=, =C-j= | New line                                                 |
-| =C-c C-a=         | Answer the agent's question (also =Return= with no text) |
-| =C-c C-c=         | Stop the agent                                           |
-| =C-c C-o=         | Change the agent's mode                                  |
-| =C-c /=           | Insert one of the agent's commands                       |
-| =M-p=, =M-n=      | Previous and next message                                |
-| =C-c C-l=         | Show the agent's log                                     |
-| =C-c C-q=         | End the conversation                                     |
+You can send a message while the agent works. It waits its turn, and comes back to you if you stop the agent.
+
+| Key               |                                                                  |
+|-------------------+------------------------------------------------------------------|
+| =Return=          | Send the message, or press the button under the cursor           |
+| =M-Return=, =C-j= | New line                                                         |
+| =C-c C-a=         | Answer the agent's question (also =Return= with no text)         |
+| =C-c C-c=         | Stop the agent. Again, if it does not react: stop waiting for it |
+| =C-c C-o=         | Change the agent's mode                                          |
+| =C-c C-s=         | Change a setting: model, effort and others                       |
+| =C-c /=           | Insert one of the agent's commands                               |
+| =M-p=, =M-n=      | Previous and next message                                        |
+| =C-c C-l=         | Show the agent's log                                             |
+| =C-c C-q=         | End the conversation                                             |
 
 =M-x acp-send-region= asks about the selected text, from any buffer.
 
@@ -97,31 +102,41 @@ Another agent, or the same one with another account:
       lem-acp:*agents*)
 #+end_src
 
-| Variable                    | Default                    |                                                                                      |
-|-----------------------------+----------------------------+--------------------------------------------------------------------------------------|
-| =lem-acp:*agents*=          | the six below              | Agents to offer: =(name program argument...)=. With a single one, it starts directly |
-| =lem-acp:*tool-lines*=      | 6                          | Lines of a tool call before the rest is folded                                       |
-| =lem-acp:*diff-context*=    | 2                          | Unchanged lines around a change                                                      |
+Always start OpenCode in plan mode. The names are those that the agent uses:
+
+#+begin_src lisp
+(setf lem-acp:*options* '(("opencode" ("mode" . "plan"))))
+#+end_src
+
+| Variable                    | Default                        |                                                                                      |
+|-----------------------------+--------------------------------+--------------------------------------------------------------------------------------|
+| =lem-acp:*agents*=          | the six below                  | Agents to offer: =(name program argument...)=. With a single one, it starts directly |
+| =lem-acp:*options*=         | none                           | Settings for new conversations, for each agent                                       |
+| =lem-acp:*tool-lines*=      | 6                              | Lines of a tool call before the rest is folded                                       |
+| =lem-acp:*diff-context*=    | 2                              | Unchanged lines around a change                                                      |
 | =lem-acp:*protected-names*= | =.git=, =.claude=, =.envrc=... | Files and folders that always ask before being written                               |
 
 ** Agents
 =M-x acp= offers the agents that are installed.
 
-| Agent                                                                                    | Tried with 0.1               |
-|------------------------------------------------------------------------------------------+------------------------------|
-| OpenCode (=opencode acp=)                                                                | yes                          |
-| Claude ([[https://github.com/agentclientprotocol/claude-agent-acp][=claude-agent-acp=]]) | yes                          |
-| Codex, Gemini, Goose, Kimi                                                               | not yet; tell us how it goes |
+| Agent                     | Tried with 0.2                                                        |
+|---------------------------+-----------------------------------------------------------------------|
+| OpenCode (=opencode acp=) | yes                                                                   |
+| Claude ([[https://github.com/agentclientprotocol/claude-agent-acp][claude-agent-acp]]) | yes                                                                   |
+| Goose (=goose acp=)       | yes                                                                   |
+| Kimi (=kimi acp=)         | starts and shows its settings; no answers, for lack of a subscription |
+| Gemini (=gemini --acp=)   | refuses personal accounts since Google moved them to Antigravity      |
+| Codex                     | not yet; tell us how it goes                                          |
 
 *** Accounts and keys
 lem-acp has no accounts and does not ask for, read or store any key. It starts the agent's own program, in the project's folder and with the environment of Lem, and that program uses its own login and configuration.
 
 - Log in once from a terminal, the way each agent explains (for example =opencode auth login=). If an agent says that it needs a login, do that and start a new conversation.
-- The model, MCP servers and permissions also come from the agent's configuration.
+- MCP servers and permissions also come from the agent's configuration, and so does the model until you change it.
 - An agent that takes its key from an environment variable only sees it if Lem does. Opened from a desktop menu, Lem may not have the variables of your shell.
 
 ** Not there yet
-Resuming an old conversation, choosing the model or adding MCP servers from the chat, images, and terminals inside the chat.
+Images, completing file names with @, forms from the agent, MCP servers added from the chat, terminals inside the chat, and agents on another machine.
 
 ** Development
 See [[file:CONTRIBUTING.org][CONTRIBUTING.org]]. =src/client.lisp= is the protocol and does not need Lem; =chat.lisp= is the buffer, =files.lisp= the access to files and =commands.lisp= the keys. The tests use a scripted agent: no account, no network.

@@ -17,6 +17,7 @@
 
 (define-key *global-keymap* "C-c a" 'lem-acp:acp)
 (define-key *global-keymap* "C-c r" 'lem-acp:acp-send-region)
+(define-key *global-keymap* "C-c o" 'lem-acp:acp-resume)
 
 ;; Enter makes a new line and C-c Return sends, if you write long messages:
 ;; (define-key lem-acp:*acp-mode-keymap* "Return" 'lem-acp:acp-newline)
@@ -33,6 +34,9 @@
 
 ;; With a single agent in the list, M-x acp starts it without asking:
 ;; (setf lem-acp:*agents* '(("opencode" "opencode" "acp")))
+
+;; Settings for new conversations, with the names that each agent uses:
+;; (setf lem-acp:*options* '(("opencode" ("mode" . "plan"))))
 
 ;;; What the chat shows
 

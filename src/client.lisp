@@ -16,6 +16,7 @@
    :agent
    :start-agent
    :stop-agent
+   :stop-agents-now
    :agent-alive-p
    :agent-log
    :request
@@ -32,6 +33,11 @@
    :+connection-closed+
    :initialize
    :new-session
+   :cwd
+   :list-sessions
+   :load-session
+   :resume-session
+   :set-option
    :prompt
    :cancel
    :set-mode))
@@ -108,9 +114,13 @@ It never travels on the wire.")
     :initform (bt2:make-lock :name "lem-acp agent")
     :reader agent-lock
     :documentation "Protects the slots below.")
-   (write-lock
-    :initform (bt2:make-lock :name "lem-acp write")
-    :reader agent-write-lock)
+   (outbox
+    :initform '()
+    :accessor agent-outbox
+    :documentation "Lines to write, oldest first. :CLOSE ends the input of the agent.")
+   (outbox-changed
+    :initform (bt2:make-condition-variable :name "lem-acp outbox")
+    :reader agent-outbox-changed)
    (pending
     :initform (make-hash-table :test 'eql)
     :reader agent-pending
@@ -154,6 +164,8 @@ They run where DISPATCH runs them, in the order the messages arrived."
                      :name "lem-acp log")
     (bt2:make-thread (lambda () (read-messages agent))
                      :name "lem-acp reader")
+    (bt2:make-thread (lambda () (write-messages agent))
+                     :name "lem-acp writer")
     agent))
 
 (defun utf-8 ()
@@ -169,9 +181,7 @@ They run where DISPATCH runs them, in the order the messages arrived."
   (let ((process (agent-process agent)))
     (bt2:make-thread
      (lambda ()
-       (ignore-errors
-        (bt2:with-lock-held ((agent-write-lock agent))
-          (close (uiop:process-info-input process))))
+       (put-in-outbox agent :close)
        (loop :repeat 20
              :while (uiop:process-alive-p process)
              :do (sleep 0.1))
@@ -182,6 +192,19 @@ They run where DISPATCH runs them, in the order the messages arrived."
            (ignore-errors (uiop:terminate-process process :urgent t)))))
      :name "lem-acp stop"))
   (values))
+
+(defun stop-agents-now (agents &optional (seconds 1))
+  "For when the program is about to end: give AGENTS a moment, then terminate them."
+  (flet ((running ()
+           (remove-if-not (lambda (agent) (uiop:process-alive-p (agent-process agent)))
+                          agents)))
+    (dolist (agent agents)
+      (put-in-outbox agent :close))
+    (loop :repeat (* 20 seconds)
+          :while (running)
+          :do (sleep 0.05))
+    (dolist (agent (running))
+      (ignore-errors (uiop:terminate-process (agent-process agent))))))
 
 (defun dispatch (agent function)
   (funcall (agent-dispatch agent) function))
@@ -232,6 +255,7 @@ They run where DISPATCH runs them, in the order the messages arrived."
                 (dispatch agent
                           (lambda ()
                             (funcall on-error +connection-closed+ "The agent exited" nil)))))
+    (put-in-outbox agent :close)
     (dispatch agent (lambda () (funcall (agent-on-exit agent) code)))))
 
 (defun receive (agent message)
@@ -267,15 +291,30 @@ They run where DISPATCH runs them, in the order the messages arrived."
                       (lambda ()
                         (funcall on-result (ref message "result")))))))))
 
+(defun put-in-outbox (agent item)
+  (bt2:with-lock-held ((agent-lock agent))
+    (setf (agent-outbox agent) (append (agent-outbox agent) (list item)))
+    (bt2:condition-notify (agent-outbox-changed agent))))
+
+(defun write-messages (agent)
+  "Write what is in the outbox. In its own thread: an agent that does not read
+would otherwise stop the editor as soon as the pipe is full."
+  (loop :with stream := (uiop:process-info-input (agent-process agent))
+        :for item := (bt2:with-lock-held ((agent-lock agent))
+                       (loop :until (agent-outbox agent)
+                             :do (bt2:condition-wait (agent-outbox-changed agent)
+                                                     (agent-lock agent)))
+                       (pop (agent-outbox agent)))
+        :until (eq item :close)
+        ;; A closed agent is not an error here: ON-EXIT reports it.
+        :do (ignore-errors
+             (write-line item stream)
+             (finish-output stream))
+        :finally (ignore-errors (close stream))))
+
 (defun send (agent message)
-  "Write MESSAGE. A closed agent is not an error: ON-EXIT reports it."
-  (let ((line (to-json message))
-        (stream (uiop:process-info-input (agent-process agent))))
-    (ignore-errors
-     (bt2:with-lock-held ((agent-write-lock agent))
-       (write-line line stream)
-       (finish-output stream)
-       t))))
+  "Leave MESSAGE to be written, and return at once."
+  (put-in-outbox agent (to-json message)))
 
 (defun request (agent method params on-result &optional (on-error (constantly nil)))
   "Call METHOD on the agent.
@@ -304,7 +343,7 @@ ON-RESULT is called with the result, or ON-ERROR with (code message data)."
 
 ;;; Protocol methods
 
-(defun initialize (agent on-result on-error &key (name "lem-acp") (version "0.1.0"))
+(defun initialize (agent on-result on-error &key (name "lem-acp") (version "0.2.0"))
   (request agent "initialize"
            (object "protocolVersion" +protocol-version+
                    "clientInfo" (object "name" name "title" "Lem" "version" version)
@@ -314,9 +353,32 @@ ON-RESULT is called with the result, or ON-ERROR with (code message data)."
                            "terminal" 'yason:false))
            on-result on-error))
 
+(defun cwd (directory)
+  "DIRECTORY as agents compare it: without the last slash."
+  (let ((trimmed (string-right-trim "/" directory)))
+    (if (string= trimmed "") "/" trimmed)))
+
 (defun new-session (agent directory on-result on-error)
   (request agent "session/new"
-           (object "cwd" directory "mcpServers" #())
+           (object "cwd" (cwd directory) "mcpServers" #())
+           on-result on-error))
+
+(defun list-sessions (agent directory cursor on-result on-error)
+  "Ask for the old sessions of DIRECTORY. CURSOR is NIL for the first page."
+  (request agent "session/list"
+           (object "cwd" (cwd directory) "cursor" (or cursor :omit))
+           on-result on-error))
+
+(defun load-session (agent session-id directory on-result on-error)
+  "Open an old session. The agent sends its messages again before the result."
+  (request agent "session/load"
+           (object "sessionId" session-id "cwd" (cwd directory) "mcpServers" #())
+           on-result on-error))
+
+(defun resume-session (agent session-id directory on-result on-error)
+  "Open an old session without its messages."
+  (request agent "session/resume"
+           (object "sessionId" session-id "cwd" (cwd directory) "mcpServers" #())
            on-result on-error))
 
 (defun prompt (agent session-id blocks on-result on-error)
@@ -332,4 +394,9 @@ ON-RESULT is called with the result, or ON-ERROR with (code message data)."
 (defun set-mode (agent session-id mode-id on-result on-error)
   (request agent "session/set_mode"
            (object "sessionId" session-id "modeId" mode-id)
+           on-result on-error))
+
+(defun set-option (agent session-id option-id value on-result on-error)
+  (request agent "session/set_config_option"
+           (object "sessionId" session-id "configId" option-id "value" value)
            on-result on-error))

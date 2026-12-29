@@ -104,3 +104,25 @@
       (ok (member "fatal: out of coffee" (getf turn :log) :test #'equal))))
   (testing "a program that does not exist"
     (ok (signals (start-agent '("/no/such/agent"))))))
+
+(deftest an-agent-that-does-not-read
+  (let* ((exit nil)
+         (agent (start-agent '("sleep" "60") :on-exit (lambda (code) (setf exit (list code)))))
+         (start (get-internal-real-time)))
+    (notify agent "x" (object "text" (make-string 3000000 :initial-element #\x)))
+    (testing "sending returns at once"
+      (ok (< (- (get-internal-real-time) start) internal-time-units-per-second)))
+    (testing "and it can still be stopped"
+      (stop-agent agent)
+      (ok (wait-until (lambda () exit))))))
+
+(deftest leaving-the-editor
+  (let ((exits 0) (start (get-internal-real-time)))
+    ;; The first one ends by itself, and the second does not.
+    (stop-agents-now (loop :for command :in (list *fake-agent* '("sleep" "60"))
+                           :collect (start-agent command
+                                                 :on-exit (lambda (code)
+                                                            (declare (ignore code))
+                                                            (incf exits)))))
+    (ok (< (- (get-internal-real-time) start) (* 3 internal-time-units-per-second)))
+    (ok (wait-until (lambda () (= 2 exits))))))

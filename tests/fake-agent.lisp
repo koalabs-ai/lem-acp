@@ -7,7 +7,10 @@
 ;;;;   garbage     prints lines that are not messages
 ;;;;   fail        answers with an error        unknown     sends things ACP does not have
 ;;;;   read PATH / write PATH   uses the files of the editor
-;;;;   many        300 chunks
+;;;;   many        300 chunks               stubborn    ignores that it is cancelled
+;;;;   later       asks first and says later what for
+;;;;   child       news of another session     weird       wrong shapes everywhere
+;;;;   usage       how full the context is
 
 (setf sb-impl::*default-external-format* :utf-8)
 (defvar *in* (sb-sys:make-fd-stream 0 :external-format :utf-8 :buffering :full))
@@ -99,6 +102,40 @@
                       (writep "written")
                       (t (between answer "\"content\":\"" "\"")))))
          (end-turn id)))
+      ((is "stubborn")
+       (say "not listening")
+       (loop :for line := (next)
+             :until (equal (method-of line) "session/prompt")
+             :finally (end-turn id) ; too late
+                      (prompt (id-of line) (between line "\"text\":\"" "\""))))
+      ((is "later")
+       (out "{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"t3\",\"title\":\"bash\"},\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow once\"}]}}")
+       (update "tool_call_update" "\"toolCallId\":\"t3\",\"rawInput\":{\"command\":[\"rm\",\"-r\",\"build\"]}")
+       (answer-to "80")
+       (end-turn id))
+      ((is "child")
+       (out "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"other\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"from the child\"}}}}")
+       (say "from the parent")
+       (end-turn id))
+      ((is "weird")
+       (update "tool_call" "\"toolCallId\":7,\"title\":12,\"status\":\"completed\",\"content\":\"text\",\"locations\":5")
+       (update "tool_call" "\"toolCallId\":\"w\",\"title\":null,\"status\":\"completed\",\"content\":[null,3,{\"type\":\"new\"}]")
+       (update "plan" "\"entries\":[null]")
+       (update "usage_update" "\"used\":\"many\",\"size\":0")
+       (out "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"fs/read_text_file\",\"params\":{\"path\":[1,2]}}")
+       (answer-to "81")
+       (out "{\"jsonrpc\":\"2.0\",\"id\":82,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"toolCallId\":\"x\"},\"options\":[]}}")
+       (answer-to "82")
+       (say "survived")
+       (end-turn id))
+      ((is "usage")
+       (update "usage_update" "\"used\":50,\"size\":200")
+       (end-turn id))
+      ((is "missing ")
+       (out "{\"jsonrpc\":\"2.0\",\"id\":83,\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"s1\",\"path\":\"~A\"}}"
+            (subseq text (1+ (position #\Space text))))
+       (say (if (search "-32002" (answer-to "83")) "no such file" "odd"))
+       (end-turn id))
       ((is "garbage")
        (out "Warning: this is not JSON")
        (out "[1,2,3]")
@@ -120,15 +157,36 @@
        (sb-ext:exit :code 3 :abort t))
       (t (say (format nil "echo: ~A" text)) (end-turn id)))))
 
+(defun options (model)
+  (format nil "\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"~A\",\"options\":[{\"group\":\"g\",\"name\":\"Group\",\"options\":[{\"value\":\"m1\",\"name\":\"Small\"},{\"value\":\"m2\",\"name\":\"Large\"}]}]}]" model))
+
 (loop
   (let* ((line (next))
          (method (method-of line))
          (id (id-of line)))
     (cond
       ((equal method "initialize")
-       (result id "{\"protocolVersion\":1,\"agentCapabilities\":{\"promptCapabilities\":{\"embeddedContext\":true}},\"agentInfo\":{\"name\":\"fake\",\"title\":\"Fake\",\"version\":\"1\"}}"))
+       (result id "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{}},\"promptCapabilities\":{\"embeddedContext\":true}},\"agentInfo\":{\"name\":\"fake\",\"title\":\"Fake\",\"version\":\"1\"}}"))
       ((equal method "session/new")
-       (result id "{\"sessionId\":\"s1\",\"modes\":{\"currentModeId\":\"ask\",\"availableModes\":[{\"id\":\"ask\",\"name\":\"Ask\"},{\"id\":\"code\",\"name\":\"Code\"}]}}")
+       (result id (format nil "{\"sessionId\":\"s1\",\"modes\":{\"currentModeId\":\"ask\",\"availableModes\":[{\"id\":\"ask\",\"name\":\"Ask\"},{\"id\":\"code\",\"name\":\"Code\"}]},~A}" (options "m1")))
        (update "available_commands_update" "\"availableCommands\":[{\"name\":\"review\",\"description\":\"Review the changes\"}]"))
       ((equal method "session/set_mode") (result id "{}"))
+      ((equal method "session/set_config_option")
+       (result id (format nil "{~A}" (options (between line "\"value\":\"" "\"")))))
+      ((equal method "session/list")
+       ;; Two pages, with one conversation of another directory.
+       (let ((cwd (between line "\"cwd\":\"" "\"")))
+         (result id (if (search "\"cursor\"" line)
+                        (format nil "{\"sessions\":[{\"sessionId\":\"new\",\"cwd\":\"~A\",\"title\":\"Newest\",\"updatedAt\":\"2026-02-01T10:00:00Z\"}]}" cwd)
+                        (format nil "{\"sessions\":[{\"sessionId\":\"old\",\"cwd\":\"~A\",\"title\":\"Fix the cart\",\"updatedAt\":\"2026-01-01T10:00:00Z\"},{\"sessionId\":\"x\",\"cwd\":\"/somewhere/else\",\"title\":\"Elsewhere\"}],\"nextCursor\":\"2\"}" cwd)))))
+      ((equal method "session/load")
+       (let ((session (between line "\"sessionId\":\"" "\"")))
+         (if (equal session "old")
+             (flet ((replay (kind text)
+                      (out "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"old\",\"update\":{\"sessionUpdate\":\"~A\",\"content\":{\"type\":\"text\",\"text\":\"~A\"}}}}" kind text)))
+               (replay "user_message_chunk" "is it ")
+               (replay "user_message_chunk" "broken?")
+               (replay "agent_message_chunk" "It was.")
+               (result id (format nil "{~A}" (options "m2"))))
+             (out "{\"jsonrpc\":\"2.0\",\"id\":~A,\"error\":{\"code\":-32603,\"message\":\"Too old\"}}" id))))
       ((equal method "session/prompt") (prompt id (between line "\"text\":\"" "\""))))))

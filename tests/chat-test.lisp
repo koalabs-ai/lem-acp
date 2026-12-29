@@ -36,7 +36,7 @@
   (lem-acp::send-prompt session text)
   (run-events (lambda () (not (funcall (state-p session :working))))))
 
-(defun call-with-session (function)
+(defun call-with-session (function &optional (start #'lem-acp::start-new))
   (lem-fake-interface:with-fake-interface ()
     (lem/common/timer:with-timer-manager (make-instance 'lem-core::lem-timer-manager)
       (uiop:with-temporary-file (:pathname marker)
@@ -47,8 +47,10 @@
           (unwind-protect
                (progn
                  (setf session (lem-acp::open-session "fake" *fake-agent*
-                                                      (uiop:native-namestring directory)))
-                 (run-events (state-p session :ready))
+                                                      (uiop:native-namestring directory)
+                                                      start))
+                 (when (eq start #'lem-acp::start-new)
+                   (run-events (state-p session :ready)))
                  (funcall function session (uiop:native-namestring (truename directory))))
             (when session
               (lem-acp::close-session session)
@@ -245,3 +247,129 @@
     (run-events (state-p session :closed))
     (ok (shows-p session "exited with code 3"))
     (ok (shows-p session "out of coffee"))))
+
+(deftest settings
+  (with-session (session)
+    (ok (search " ready, Ask, Small " (lem-acp::status-text session)))
+    (lem-acp::change-option session "model" "m2")
+    (run-events (lambda () (search "Large" (lem-acp::status-text session))))
+    (testing "an agent with modes only among its settings"
+      (setf (lem-acp::session-modes session) '()
+            (lem-acp::session-options session)
+            (list (object "id" "m" "name" "Mode" "category" "mode" "currentValue" "p"
+                          "options" (list (object "value" "p" "name" "Plan")))))
+      (ok (search " ready, Plan " (lem-acp::status-text session))))
+    (say session "usage")
+    (ok (search "25% full" (lem-acp::status-text session))))
+  (testing "settings for new conversations"
+    (let ((lem-acp:*options* '(("fake" ("model" . "m2")))))
+      (with-session (session)
+        (run-events (lambda () (search "Large" (lem-acp::status-text session))))
+        (ok t)))))
+
+(deftest names-in-the-modeline
+  (ok (equal (lem-acp::short-name "Provider / Model 5 (fast, new)") "Model 5"))
+  (ok (equal (lem-acp::short-name nil) ""))
+  (ok (= 24 (length (lem-acp::short-name (make-string 80 :initial-element #\x))))))
+
+(deftest choosing
+  (let ((choices '("Build" "Plan" "Model 1" "Model 10")))
+    (flet ((match (input) (lem-acp::match-choice input choices)))
+      (ok (equal (match "build") "Build"))
+      (ok (equal (match "pla") "Plan"))
+      (ok (equal (match "Model 1") "Model 1"))
+      (ok (null (match "model")))
+      (ok (null (match "")))
+      (ok (null (match "other"))))))
+
+(deftest dates
+  (ok (null (lem-acp::local-date nil)))
+  (ok (null (lem-acp::local-date "yesterday")))
+  (ok (equal (lem-acp::local-date "2026-02-01T10:05:00") "2026-02-01 10:05"))
+  (ok (= 16 (length (lem-acp::local-date "2026-02-01T10:05:00.123Z")))))
+
+(deftest messages-that-wait
+  (with-session (session)
+    (lem-acp::send-prompt session "slow")
+    (lem-acp::send-prompt session "first")
+    (lem-acp::send-prompt session "second")
+    (ok (search "2 waiting" (lem-acp::status-text session)))
+    (testing "stopping gives them back, before what is being typed"
+      (lem-acp::set-input session "third")
+      (lem-acp::cancel-turn session)
+      (run-events (state-p session :ready))
+      (ok (equal (lem-acp::input-string session) (format nil "first~%second~%third")))
+      (ok (not (shows-p session "echo: first"))))
+    (testing "they are sent in order when the agent is free"
+      (lem-acp::set-input session "")
+      (lem-acp::send-prompt session "permission")
+      (lem-acp::send-prompt session "one")
+      (lem-acp::send-prompt session "two")
+      (run-events (asked-p session))
+      (answer-with session "Allow once")
+      (run-events (lambda () (shows-p session "echo: two")))
+      (ok (< (shows-p session "you chose yes") (shows-p session "echo: one")
+             (shows-p session "echo: two"))))))
+
+(deftest an-agent-that-does-not-stop
+  (with-session (session)
+    (lem-acp::send-prompt session "stubborn")
+    (run-events (lambda () (shows-p session "not listening")))
+    (lem-acp::cancel-turn session)
+    (ok (search "stopping" (lem-acp::status-text session)))
+    (lem-acp::cancel-turn session)
+    (ok (funcall (state-p session :ready)))
+    (testing "its late answer does not end the next turn"
+      (say session "hello")
+      (ok (shows-p session "Hello there")))))
+
+(deftest details-that-come-later
+  (with-session (session)
+    (lem-acp::send-prompt session "later")
+    (run-events (lambda () (shows-p session "$ rm -r build")))
+    (answer-with session "Allow once")
+    (run-events (state-p session :ready))
+    (ok (shows-p session "-> Allow once"))))
+
+(deftest odd-agents
+  (with-session (session project)
+    (say session "child")
+    (ok (shows-p session "from the parent"))
+    (ok (not (shows-p session "from the child")))
+    (say session "weird")
+    (ok (shows-p session "survived"))
+    (say session (format nil "missing ~Anew.txt" project))
+    (ok (shows-p session "no such file"))))
+
+(deftest old-conversations
+  (flet ((label (session n)
+           (lem-acp::option-label
+            (nth n (lem-acp::question-options
+                    (first (lem-acp::session-questions session)))))))
+    (testing "the user chooses, and reads it again"
+      (call-with-session
+       (lambda (session project)
+         (declare (ignore project))
+         (run-events (asked-p session))
+         (ok (search "  Newest" (label session 0)))
+         (ok (search "  Fix the cart" (label session 1)))
+         (ok (null (nthcdr 2 (lem-acp::question-options
+                              (first (lem-acp::session-questions session))))))
+         (answer-with session (label session 1))
+         (run-events (state-p session :ready))
+         (ok (shows-p session "> is it broken?"))
+         (ok (shows-p session "It was."))
+         (ok (equal (lem-acp::session-id session) "old"))
+         (ok (search "Large" (lem-acp::status-text session))))
+       #'lem-acp::start-old))
+    (testing "one that cannot be opened leaves a new one"
+      (call-with-session
+       (lambda (session project)
+         (declare (ignore project))
+         (run-events (asked-p session))
+         (answer-with session (label session 0))
+         (run-events (state-p session :ready))
+         (ok (shows-p session "Too old"))
+         (say session "hello")
+         (ok (shows-p session "Hello there")))
+       #'lem-acp::start-old))))

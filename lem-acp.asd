@@ -24,7 +24,7 @@
           t))
 
 (defsystem "lem-acp"
-  :version "0.1.0"
+  :version "0.2.0"
   :author "Miguel Valencia"
   :license "MIT"
   :description "Chat with coding agents in Lem through the Agent Client Protocol (ACP)"

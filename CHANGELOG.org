@@ -1,5 +1,22 @@
 * Changelog
 
+** 0.2.0
+New:
+- =M-x acp-resume= continues an old conversation of the project.
+- =C-c C-s= changes the model, the effort and the other settings of the agent. =lem-acp:*options*= sets them for new conversations.
+- Messages sent while the agent works wait for their turn.
+- The modeline shows the model and how full the context is. A message says when an agent finishes out of sight.
+
+Fixed:
+- The mode could not be changed in agents that offer it as a setting, such as OpenCode.
+- An agent that does not stop: the second =C-c C-c= gives you the chat back.
+- An agent that does not read its input cannot stop the editor.
+- Agents that ignore the end of their input, such as Goose, kept running after leaving Lem.
+- The news of a sub-agent is not mixed with the conversation.
+- A permission question is updated when its details arrive late.
+- Data in unexpected shapes no longer leaves an agent waiting. Errors of lem-acp appear in the chat.
+- Reading a file that does not exist gives the error that agents expect.
+
 ** 0.1.0
 First version.
 

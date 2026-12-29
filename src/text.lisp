@@ -8,16 +8,19 @@
    :*tool-lines*
    :*diff-context*
    :*protected-names*
+   :*options*
    ;; modes
    :acp-mode
    :*acp-mode-keymap*
    ;; commands
    :acp
+   :acp-resume
    :acp-return
    :acp-newline
    :acp-cancel
    :acp-answer
    :acp-set-mode
+   :acp-set-option
    :acp-insert-command
    :acp-previous-input
    :acp-next-input
@@ -52,16 +55,22 @@
   (:light :foreground "red3")
   (:dark :foreground "light coral"))
 
+(defun text-of (value)
+  "VALUE as a string. Agents sometimes send a number or a list where text goes."
+  (cond ((null value) "")
+        ((stringp value) value)
+        (t (princ-to-string value))))
+
 (defun lines (string)
   "STRING as a list of lines, without the empty one after a final newline."
-  (let ((lines (uiop:split-string (or string "") :separator '(#\Newline))))
+  (let ((lines (uiop:split-string (text-of string) :separator '(#\Newline))))
     (if (equal (first (last lines)) "")
         (butlast lines)
         lines)))
 
 (defun one-line (string)
   (substitute #\Space #\Newline (string-trim '(#\Space #\Newline #\Return #\Tab)
-                                             (or string ""))))
+                                             (text-of string))))
 
 ;;; Diff
 
