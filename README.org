@@ -15,10 +15,10 @@ Version 0.2, new and lightly used. Please report what breaks.
 - Changes the model, the effort and the mode, when the agent offers them.
 - Shows each tool call, with a diff of every edit.
 - Shows the whole command or change when the agent asks for permission.
-- Gives the agent the text of your open buffers, saved or not, and updates them when it writes.
+- Gives the text of your open buffers, saved or not, to the agents that read through the editor, and updates the buffers when they write.
 - Asks before the agent uses the editor to read or write outside the project, or to write files that can run commands: =.git/=, shell startup files, CI and agent settings. In your home folder, or above it, it asks for every file.
 
-An agent is a program with your own permissions. The last point covers what it does /through the editor/; what it does by itself depends on the agent and its mode.
+An agent is a program with your own permissions. The last two points cover what it does /through the editor/; what it does by itself depends on the agent and its mode. Of the agents that we tried, Goose reads and writes through the editor. OpenCode and Claude use the disk directly, so save your files before you ask them.
 
 *** Ask about a piece of code
 Select it, then =M-x acp-send-region=. It goes to the conversation of the same project.
