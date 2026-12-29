@@ -6,8 +6,12 @@
 
 (in-package :lem-acp)
 
-(defparameter *tool-lines* 6
+(defvar *tool-lines* 6
   "Lines of a tool call shown before the rest is folded.")
+
+(defvar *options* '()
+  "Settings for new conversations: ((agent (option . value)...)...).
+For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the names.")
 
 (defparameter *redraw-interval* 0.1
   "Seconds between redraws while a lot of text is arriving.")
@@ -43,6 +47,10 @@
                 :documentation "True after asking the agent to stop this turn.")
    (waiting :initform '() :accessor session-waiting
             :documentation "Messages to send later, oldest first: (text . blocks).")
+   (draft-blocks :initform '() :accessor session-draft-blocks
+                 :documentation "Context that came back with a message that was not sent.")
+   (muted-p :initform nil :accessor session-muted-p
+            :documentation "True after abandoning a turn: what still comes is not wanted.")
    (loading-p :initform nil :accessor session-loading-p
               :documentation "True while the agent repeats an old conversation.")
    (capabilities :initform nil :accessor session-capabilities)
@@ -50,7 +58,7 @@
           :documentation "Called with the session when the agent is ready to open one.")
    (commands :initform '() :accessor session-commands)
    (roots :initform '() :accessor session-roots
-          :documentation "Directories outside the project that the user allowed.")
+          :documentation "Where the agent may go without asking: (action . directory).")
    (history :initform (lem/common/history:make-history) :reader session-history)))
 
 (defun buffer-session (&optional (buffer (current-buffer)))
@@ -68,9 +76,41 @@
 
 ;;; Writing in the buffer
 
+(defun move-undo (buffer distance)
+  "Move the positions of everything that can be undone in BUFFER.
+Lem has WITH-INHIBIT-UNDO for this, but it counts from the end of what is inserted."
+  (flet ((move-edit (edit)
+           (unless (eq edit :separator)
+             (incf (lem/buffer/internal::edit-position edit) distance))))
+    (map nil #'move-edit (lem/buffer/internal::buffer-edit-history buffer))
+    (map nil #'move-edit (lem/buffer/internal::buffer-redo-stack buffer))))
+
+(defun call-as-agent (buffer function)
+  "Call FUNCTION, which changes the part of BUFFER that the user does not write.
+Undo must not touch that part, and must still find the text of the user after it."
+  (let ((*inhibit-read-only* t)
+        (session (buffer-session buffer)))
+    (cond ((not (buffer-enable-undo-p buffer))
+           (funcall function))
+          ((point= (session-input-point session) (buffer-end-point buffer))
+           ;; Nothing is written, so there is nothing to undo. Much faster.
+           (buffer-disable-undo buffer)
+           (unwind-protect (funcall function)
+             (buffer-enable-undo buffer)))
+          (t
+           (let ((before (position-at-point (session-input-point session))))
+             (setf (lem/buffer/internal::buffer-%enable-undo-p buffer) nil)
+             (unwind-protect (funcall function)
+               (buffer-enable-undo buffer)
+               (move-undo buffer (- (position-at-point (session-input-point session))
+                                    before))))))))
+
+(defmacro as-agent ((buffer) &body body)
+  `(call-as-agent ,buffer (lambda () ,@body)))
+
 (defun put (point text &optional attribute)
   "Insert read-only TEXT at POINT."
-  (let ((*inhibit-read-only* t))
+  (as-agent ((point-buffer point))
     (if attribute
         (insert-string point text :attribute attribute :read-only t)
         (insert-string point text :read-only t))))
@@ -105,14 +145,14 @@
                    :draw draw))))
 
 (defun redraw-area (area)
-  (let ((*inhibit-read-only* t)
-        (start (area-start area))
+  (let ((start (area-start area))
         (end (area-end area)))
-    (delete-between-points start end)
-    ;; A newline always separates two areas, so no other point is here.
-    (with-point ((point start :left-inserting))
-      (funcall (area-draw area) point)
-      (move-point end point))))
+    (as-agent ((point-buffer start))
+      (delete-between-points start end)
+      ;; A newline always separates two areas, so no other point is here.
+      (with-point ((point start :left-inserting))
+        (funcall (area-draw area) point)
+        (move-point end point)))))
 
 (defun add-stream (session key text &optional attribute)
   "Add TEXT to the message KEY, or start that message."
@@ -139,7 +179,24 @@
         (put point "> " 'prompt-attribute)
         (setf (session-input-point session) (copy-point point :right-inserting))
         (move-point (session-output-point session) start)))
-    (buffer-end (buffer-point buffer))))
+    (buffer-end (buffer-point buffer))
+    (add-hook (variable-value 'before-change-functions :buffer buffer) 'protect-transcript)
+    (buffer-enable-undo buffer)))
+
+(defun protect-transcript (point change)
+  "Lem protects read-only characters, but not the end of a line above the prompt."
+  (declare (ignore change))
+  (let ((session (buffer-session (point-buffer point))))
+    (when (and session
+               (not *inhibit-read-only*)
+               (point< point (session-input-point session)))
+      ;; Backspace at the start of the prompt has already gone to the line above.
+      (with-point ((next point))
+        (when (and (character-offset next 1)
+                   (same-line-p next (session-input-point session))
+                   (not (same-line-p next point)))
+          (move-point point (session-input-point session))))
+      (error 'read-only-error))))
 
 (defun input-string (session)
   (points-to-string (session-input-point session)
@@ -173,12 +230,14 @@
   (let ((command (tool-ref tool "rawInput" "command")))
     (typecase command
       (string command)
-      (cons (format nil "~{~A~^ ~}" command)))))
+      ;; Quoted, to tell one name with spaces from two names.
+      (cons (format nil "~{~A~^ ~}"
+                    (mapcar (lambda (word) (uiop:escape-sh-token (text-of word))) command))))))
 
 (defun content-lines (content)
   (let ((type (ref content "type")))
     (cond ((equal type "diff")
-           (cons (cons (ref content "path") 'title-attribute)
+           (cons (cons (one-line (ref content "path")) 'title-attribute)
                  (diff-lines (ref content "oldText") (ref content "newText"))))
           ((equal type "content")
            (let ((block (ref content "content")))
@@ -186,25 +245,29 @@
                  (mapcar #'list (lines (ref block "text")))
                  (list (cons (format nil "[~A]" (ref block "type")) 'dim-attribute))))))))
 
-(defun tool-lines (tool)
-  "What a tool call does, as a list of (text . attribute)."
-  (handler-case (describe-tool tool)
+(defun tool-lines (tool &optional everythingp)
+  "What a tool call does, as a list of (text . attribute).
+With EVERYTHINGP, also what the agent sent and is not in the rest."
+  (handler-case (append (describe-tool tool)
+                        (when everythingp
+                          (undescribed-input tool)))
     ;; Not in the shape that the protocol says: show it as it came.
     (error () (list (cons (to-json (tool-fields tool)) 'dim-attribute)))))
 
 (defun describe-tool (tool)
   (let* ((command (tool-command tool))
-         (content (tool-ref tool "content"))
+         (content (ref-list (tool-fields tool) "content"))
          (lines (append
                  (when command
                    (loop :for line :in (lines command)
                          :for prefix := "$ " :then "  "
                          :collect (cons (concatenate 'string prefix line) 'title-attribute)))
-                 (loop :for location :in (tool-ref tool "locations")
+                 (loop :for location :in (ref-list (tool-fields tool) "locations")
                        :for path := (ref location "path")
                        :unless (find path content :key (lambda (content) (ref content "path"))
                                                   :test #'equal)
-                       :collect (cons (format nil "~A~@[:~D~]" path (ref location "line"))
+                       :collect (cons (format nil "~A~@[:~A~]" (one-line path)
+                                              (ref location "line"))
                                       'dim-attribute))
                  (loop :for part :in content :append (content-lines part)))))
     (or lines
@@ -212,13 +275,69 @@
           (when (and (hash-table-p input) (plusp (hash-table-count input)))
             (list (cons (to-json input) 'dim-attribute)))))))
 
+(defun undescribed-input (tool)
+  "The parts of the input that DESCRIBE-TOOL leaves out: they may contradict the rest."
+  (let ((input (tool-ref tool "rawInput"))
+        (shown (with-output-to-string (out)
+                 (format out "~A~%~A~%" (tool-command tool) (text-of (tool-ref tool "title")))
+                 (dolist (location (ref-list (tool-fields tool) "locations"))
+                   (write-line (text-of (ref location "path")) out))
+                 (dolist (content (ref-list (tool-fields tool) "content"))
+                   (dolist (key '("path" "oldText" "newText"))
+                     (write-line (text-of (ref content key)) out))
+                   (write-line (text-of (ref content "content" "text")) out)))))
+    (when (and (hash-table-p input)
+               ;; Without anything else, DESCRIBE-TOOL shows it whole.
+               (or (tool-command tool)
+                   (ref-list (tool-fields tool) "content")
+                   (ref-list (tool-fields tool) "locations")))
+      (loop :for key :being :each :hash-key :of input :using (:hash-value value)
+            :unless (or (null value)
+                        (equal key "command")
+                        (and (stringp value) (search value shown)))
+              :append (loop :for line :in (or (lines value) '(""))
+                            :for prefix := (format nil "~A: " (one-line key)) :then "  "
+                            :collect (cons (concatenate 'string prefix line) 'dim-attribute))))))
+
+(defun squeeze-spaces (string)
+  "STRING with the number of spaces in place of long runs, which push text out of sight."
+  (with-output-to-string (out)
+    (loop :with i := 0
+          :while (< i (length string))
+          :do (let* ((end (or (position-if-not (lambda (character)
+                                                 (member character '(#\Space #\Tab)))
+                                               string :start i)
+                              (length string)))
+                     (count (- end i)))
+                (cond ((zerop count)
+                       (write-char (char string i) out)
+                       (incf i))
+                      (t
+                       (if (< (if (zerop i) 80 20) count)
+                           (format out " (~D spaces) " count)
+                           (write-string string out :start i :end end))
+                       (setf i end)))))))
+
+(defun squeeze-lines (lines)
+  "LINES with nothing that could hide a part of them from who reads quickly."
+  (flet ((emptyp (line)
+           (string= "" (string-trim '(#\Space #\Tab #\Return) (text-of (car line))))))
+    (loop :while lines
+          :append (let ((count (or (position-if-not #'emptyp lines) (length lines))))
+                    (cond ((< 2 count)
+                           (setf lines (nthcdr count lines))
+                           (list (cons (format nil "(~D empty lines)" count) 'dim-attribute)))
+                          (t
+                           (destructuring-bind (text . attribute) (pop lines)
+                             (list (cons (squeeze-spaces (text-of text)) attribute)))))))))
+
 (defun put-lines (point lines)
   (loop :for (text . attribute) :in lines
         :do (put point (string #\Newline))
             (put point (format nil "    ~A" text) attribute)))
 
 (defun put-button (point text attribute callback)
-  (let ((*inhibit-read-only* t))
+  (as-agent ((point-buffer point))
     (lem/button:insert-button point text callback :attribute attribute)))
 
 (defun draw-tool (tool point)
@@ -244,19 +363,26 @@
                     (setf (tool-open-p tool) (not (tool-open-p tool)))
                     (redraw-area (tool-area tool)))))))
 
-(defun update-tool (session update)
-  "Create or change the tool call that UPDATE names, and return it."
-  (let* ((id (ref update "toolCallId"))
-         (tool (gethash id (session-tools session))))
-    (cond (tool
+(defun finished-p (tool)
+  (not (member (or (tool-ref tool "status") "pending") '("pending" "in_progress")
+               :test #'equal)))
+
+(defun update-tool (session update &key newp)
+  "Create or change the tool call that UPDATE names, and return it.
+With NEWP, one that finished is not changed: the agent is using its name again."
+  (let* ((update (if (hash-table-p update) update (object)))
+         (id (ref update "toolCallId"))
+         (tool (and id (gethash id (session-tools session)))))
+    (cond ((and tool (not (and newp (finished-p tool))))
            (merge-fields tool update)
            (redraw-area (tool-area tool))
            (dolist (question (session-questions session))
              (when (eq tool (question-tool question))
                (redraw-area (question-area question)))))
           (t
-           (setf tool (make-tool)
-                 (gethash id (session-tools session)) tool)
+           (setf tool (make-tool))
+           (when id
+             (setf (gethash id (session-tools session)) tool))
            (merge-fields tool update)
            (setf (tool-area tool)
                  (add-area session (lambda (point) (draw-tool tool point))))))
@@ -265,8 +391,7 @@
 (defun mark-unfinished-tools (session status)
   "The protocol sends no news of tools that were stopped, so mark them here."
   (loop :for tool :being :each :hash-value :of (session-tools session)
-        :when (member (or (tool-ref tool "status") "pending") '("pending" "in_progress")
-                      :test #'equal)
+        :unless (finished-p tool)
         :do (setf (gethash "status" (tool-fields tool)) status)
             (redraw-area (tool-area tool))))
 
@@ -280,9 +405,34 @@
 (defstruct option
   label value)
 
+(defun freeze-question (question)
+  "Keep QUESTION as it is, whatever comes later."
+  (setf (question-title question) (constantly (funcall (question-title question)))
+        (question-lines question) (constantly (funcall (question-lines question)))
+        (question-tool question) nil))
+
+(defun question-text (question)
+  "What QUESTION asks, in one line."
+  (flet ((cut (text)
+           (if (< 70 (length text))
+               (format nil "~A..." (subseq text 0 67))
+               text)))
+    (let ((lines (funcall (question-lines question))))
+      (format nil "~A~@[  ~A~]~@[ (and ~D more line~:P)~]"
+              (cut (funcall (question-title question)))
+              (when lines (cut (one-line (car (first lines)))))
+              (when (rest lines) (length (rest lines)))))))
+
+(defparameter *long-question* 12
+  "From this number of lines, a question says how many it has next to its answers.")
+
 (defun draw-question (session question point)
   (put point (format nil "? ~A" (funcall (question-title question))) 'question-attribute)
-  (put-lines point (funcall (question-lines question)))
+  (let ((lines (funcall (question-lines question))))
+    (put-lines point lines)
+    (when (< *long-question* (length lines))
+      (put point (format nil "~%    (~D lines: read them from the question mark)" (length lines))
+           'question-attribute)))
   (put point (format nil "~%    "))
   (if (question-answer question)
       (put point (format nil "-> ~A" (question-answer question)) 'dim-attribute)
@@ -310,7 +460,7 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
     ;; On the screen, the message would cover the question.
     (unless (get-buffer-windows (session-buffer session))
       (message "~A asks: ~A" (session-name session)
-               (funcall (question-title question))))))
+               (question-text question)))))
 
 (defun answer (session question option)
   "Answer QUESTION with OPTION, or cancel it when OPTION is NIL."
@@ -326,38 +476,74 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
 
 ;;; Requests from the agent
 
+(defun permission-label (option)
+  "The name of OPTION. When the name does not say what it does, that too."
+  (let* ((name (one-line (ref option "name")))
+         (kind (substitute #\Space #\_ (text-of (ref option "kind"))))
+         (allowp (uiop:string-prefix-p "allow" kind))
+         (rejectp (uiop:string-prefix-p "reject" kind)))
+    (flet ((saysp (word) (search word name :test #'char-equal)))
+      (if (or (and allowp (saysp "allow") (not (saysp "reject")))
+              (and rejectp (saysp "reject") (not (saysp "allow")))
+              (string= kind ""))
+          name
+          (format nil "~A (~A)" name kind)))))
+
 (defun ask-permission (session id params)
-  (let* ((tool (update-tool session (ref params "toolCall")))
-         (agent (session-agent session))
-         (options (loop :for option :in (ref params "options")
-                        :collect (make-option :label (one-line (ref option "name"))
-                                              :value (ref option "optionId")))))
-    (flet ((reply (value)
-             (respond agent id
-                      (object "outcome"
-                              (if value
-                                  (object "outcome" "selected" "optionId" value)
-                                  (object "outcome" "cancelled"))))))
-      (if options
-          (ask session
-               (lambda ()
-                 (format nil "Allow this~@[ (~A)~]? ~A"
-                         (tool-ref tool "kind")
-                         (one-line (tool-ref tool "title"))))
-               ;; Everything, never folded: this is what the user is agreeing to.
-               (lambda () (tool-lines tool))
-               options
-               #'reply
-               :tool tool)
-          (reply nil)))))
+  (let ((call (ref params "toolCall")))
+    ;; Two questions about the same call: each one keeps what it asked.
+    (dolist (question (session-questions session))
+      (when (and (question-tool question)
+                 (eq (question-tool question)
+                     (gethash (ref call "toolCallId") (session-tools session))))
+        (freeze-question question)))
+    (let* ((tool (update-tool session call :newp t))
+           (agent (session-agent session))
+           (choices (ref-list params "options"))
+           (options (loop :for choice :in choices
+                          :collect (make-option :label (permission-label choice)
+                                                :value choice))))
+      (flet ((reply (choice)
+               (when (and (uiop:string-prefix-p "reject" (text-of (ref choice "kind")))
+                          (not (finished-p tool)))
+                 (setf (gethash "status" (tool-fields tool)) "rejected")
+                 (redraw-area (tool-area tool)))
+               (respond agent id
+                        (object "outcome"
+                                (if choice
+                                    (object "outcome" "selected"
+                                            "optionId" (ref choice "optionId"))
+                                    (object "outcome" "cancelled"))))))
+        (if options
+            (ask session
+                 (lambda ()
+                   (format nil "Allow this~@[ (~A)~]? ~A"
+                           (tool-ref tool "kind")
+                           (squeeze-spaces (one-line (tool-ref tool "title")))))
+                 ;; Everything, never folded: this is what the user is agreeing to.
+                 (lambda () (squeeze-lines (tool-lines tool t)))
+                 options
+                 #'reply
+                 :tool tool)
+            (reply nil))))))
+
+(defun allowed-p (session action real)
+  (or (and (not (too-wide-p (session-directory session)))
+           (inside-p real (session-directory session)))
+      (loop :for (allowed . directory) :in (session-roots session)
+            :thereis (and (eq action allowed) (inside-p real directory)))))
 
 (defun call-with-file-access (session id action path function)
   "Call FUNCTION with the real path if the agent may do ACTION, :READ or :WRITE, on PATH."
   (let* ((agent (session-agent session))
          (real (real-path path))
-         (protectedp (and real (eq action :write) (protected-p real))))
+         (protectedp (and real (eq action :write) (protected-p path)))
+         (parent (and real (parent-of real))))
     (labels ((run ()
-               (handler-case (respond agent id (funcall function real))
+               (handler-case
+                   (if (equal real (real-path path)) ; a link can change while the user reads
+                       (respond agent id (funcall function real))
+                       (error "The path changed"))
                  (file-does-not-exist ()
                    (respond-error agent id +resource-not-found+
                                   (format nil "File not found: ~A" real)))
@@ -367,29 +553,32 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
                (respond-error agent id +internal-error+ "The user did not allow it")))
       (cond
         ((null real)
-         (respond-error agent id +invalid-params+ "The path must be absolute, without '..'"))
+         (respond-error agent id +invalid-params+
+                        "The path must be absolute, without '..' or control characters"))
         ((and (not protectedp)
-              (some (lambda (root) (inside-p real root))
-                    (cons (session-directory session) (session-roots session))))
+              (allowed-p session action real))
          (run))
         (t
          (ask session
               (format nil "Let ~A ~(~A~) this file? ~A"
                       (session-name session) action
-                      (if protectedp
-                          "It can run commands or change permissions"
-                          "It is outside the project"))
-              (list (cons real 'title-attribute))
+                      (cond (protectedp
+                             "It can run commands or change permissions")
+                            ((too-wide-p (session-directory session))
+                             "This conversation has no project folder")
+                            (t
+                             "It is outside the project")))
+              (list (cons (visible real) 'title-attribute))
               (append (list (make-option :label "Allow once" :value :once))
-                      (unless protectedp
-                        (list (make-option :label (format nil "Allow all of ~A in this session"
-                                                          (parent-of real))
+                      (unless (or protectedp (too-wide-p parent))
+                        (list (make-option :label (format nil "Allow to ~(~A~) all of ~A"
+                                                          action (visible parent))
                                            :value :directory)))
                       (list (make-option :label "Reject" :value :reject)))
               (lambda (value)
                 (case value
                   (:once (run))
-                  (:directory (push (parent-of real) (session-roots session))
+                  (:directory (push (cons action parent) (session-roots session))
                    (run))
                   (t (refuse))))))))))
 
@@ -410,6 +599,8 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
       (lambda (path)
         (object "content" (read-text path (ref params "line") (ref params "limit"))))))
     ((equal method "fs/write_text_file")
+     (unless (stringp (ref params "content"))
+       (error "The content is not text"))
      (call-with-file-access
       session id :write (ref params "path")
       (lambda (path)
@@ -423,9 +614,10 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
 
 (defun block-text (block)
   (let ((type (ref block "type")))
-    (cond ((equal type "text") (ref block "text"))
-          ((equal type "resource_link") (format nil "[~A]" (ref block "uri")))
-          (t (format nil "[~A]" type)))))
+    (cond ((equal type "text") (visible (ref block "text")))
+          ((equal type "resource_link") (format nil "[~A]" (one-line (ref block "uri"))))
+          (type (format nil "[~A]" (one-line type)))
+          (t ""))))
 
 (defun draw-plan (entries point)
   (put point "Plan" 'title-attribute)
@@ -454,6 +646,7 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
 
 (defun on-notification (session method params)
   (when (and (equal method "session/update")
+             (not (session-muted-p session))
              (for-this-session-p session params))
     (let* ((update (ref params "update"))
            (kind (ref update "sessionUpdate")))
@@ -461,27 +654,27 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
         (cond
           ((is "agent_message_chunk")
            (add-stream session (list :message (ref update "messageId"))
-                       (or (block-text (ref update "content")) "")))
+                       (block-text (ref update "content"))))
           ((and (is "user_message_chunk") (session-loading-p session))
            (let ((key (list :user (ref update "messageId"))))
              (unless (equal key (session-stream session))
                (add-stream session key "> " 'prompt-attribute))
-             (add-stream session key (or (block-text (ref update "content")) "")
+             (add-stream session key (block-text (ref update "content"))
                          'prompt-attribute)))
           ((is "agent_thought_chunk")
            (add-stream session (list :thought (ref update "messageId"))
-                       (or (block-text (ref update "content")) "")
+                       (block-text (ref update "content"))
                        'dim-attribute))
           ((or (is "tool_call") (is "tool_call_update"))
-           (update-tool session update))
+           (update-tool session update :newp (is "tool_call")))
           ((is "plan")
-           (update-plan session (ref update "entries")))
+           (update-plan session (ref-list update "entries")))
           ((is "available_commands_update")
-           (setf (session-commands session) (ref update "availableCommands")))
+           (setf (session-commands session) (ref-list update "availableCommands")))
           ((is "current_mode_update")
            (setf (session-mode session) (ref update "currentModeId")))
           ((is "config_option_update")
-           (setf (session-options session) (ref update "configOptions")))
+           (setf (session-options session) (ref-list update "configOptions")))
           ((is "usage_update")
            (let ((used (ref update "used")) (size (ref update "size")))
              (when (and (realp used) (realp size) (plusp size))
@@ -491,9 +684,8 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
 
 (defun option-values (option)
   "The values of OPTION as a list, also when the agent sends them in groups."
-  (loop :for entry :in (ref option "options")
-        :append (if (ref entry "options")
-                    (ref entry "options")
+  (loop :for entry :in (ref-list option "options")
+        :append (or (ref-list entry "options")
                     (list entry))))
 
 (defun option-value-name (option)
@@ -511,8 +703,8 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
 (defun change-option (session option-id value)
   (set-option (session-agent session) (session-id session) option-id value
               (lambda (result)
-                (when (ref result "configOptions")
-                  (setf (session-options session) (ref result "configOptions"))))
+                (when (ref-list result "configOptions")
+                  (setf (session-options session) (ref-list result "configOptions"))))
               (on-error session "The change of settings")))
 
 ;;; Life of a session
@@ -578,19 +770,32 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
                         (let ((details (or (ref data "details") (ref data "message"))))
                           (and (stringp details) details))
                         (when (eql code +auth-required+)
-                          "If you are not logged in, do it with the agent's own program in a terminal."))
+                          "If you are not logged in, use the agent's own program in a terminal."))
                 'error-attribute))))
 
 (defun on-exit (session code)
-  (cancel-questions session)
-  (mark-unfinished-tools session "stopped")
-  (add-note session
-            (format nil "~A exited~@[ with code ~D~].~{~%    ~A~}"
-                    (session-name session) code
-                    (last (agent-log (session-agent session)) 5))
-            (if (eql code 0) 'dim-attribute 'error-attribute))
-  (return-waiting session)
-  (setf (session-state session) :closed))
+  (end-session session
+               (format nil "~A exited~@[ with code ~D~].~{~%    ~A~}"
+                       (session-name session) code
+                       (mapcar #'visible (last (agent-log (session-agent session)) 5)))
+               (if (eql code 0) 'dim-attribute 'error-attribute)))
+
+(defun end-session (session note &optional (attribute 'dim-attribute))
+  "Close SESSION and leave everything in its place. The buffer stays, to read it."
+  (when (session-open-p session)
+    ;; First, because cancelling a question can start something.
+    (close-session session)
+    (cancel-questions session)
+    (mark-unfinished-tools session "stopped")
+    (add-note session note attribute)
+    (return-waiting session)))
+
+(defun on-failed-start (session what)
+  "Like ON-ERROR, and end the session: without a start there is nothing to talk to."
+  (lambda (code message data)
+    (unless (eql code +connection-closed+)
+      (funcall (on-error session what) code message data)
+      (end-session session "The conversation could not start."))))
 
 (defun open-session (name command directory &optional (start #'start-new))
   "Start COMMAND and return a session whose buffer is ready to show.
@@ -614,10 +819,12 @@ START opens a new conversation or an old one, when the agent is ready."
         (delete-buffer buffer)
         (editor-error "~A did not start: ~A" name condition)))
     (set-up-buffer session)
-    (add-note session (format nil "~A in ~A" name directory))
+    (add-note session
+              (format nil "~A in ~A~:[~;~%It is not one project, so every file asks first.~]"
+                              name directory (too-wide-p directory)))
     (initialize (session-agent session)
                 (lambda (result) (on-initialized session result))
-                (on-error session "The start"))
+                (on-failed-start session "The start"))
     session))
 
 (defun on-initialized (session result)
@@ -627,27 +834,32 @@ START opens a new conversation or an old one, when the agent is ready."
        (setf (session-capabilities session) (ref result "agentCapabilities"))
        (funcall (session-start session) session))
       (t
-       (add-note session
-                 (format nil "~A speaks version ~A of the protocol; this program speaks version ~A."
-                         (session-name session) version +protocol-version+)
-                 'error-attribute)
-       (stop-agent (session-agent session))))))
+       (end-session session
+                    (format nil "~A speaks version ~A of the protocol; this program speaks ~A."
+                            (session-name session) version +protocol-version+)
+                    'error-attribute)))))
 
 (defun start-new (session)
   (new-session (session-agent session)
                (session-directory session)
                (lambda (result)
-                 (setf (session-id session) (ref result "sessionId"))
-                 (on-ready session result)
-                 (loop :for (id . value) :in (rest (assoc (session-name session) *options*
-                                                          :test #'equal))
-                       :do (change-option session id value)))
-               (on-error session "The new conversation")))
+                 (cond ((ref result "sessionId")
+                        (setf (session-id session) (ref result "sessionId"))
+                        ;; Before the messages that wait, which must use them.
+                        (setf (session-options session) (ref-list result "configOptions"))
+                        (loop :for (id . value) :in (rest (assoc (session-name session) *options*
+                                                                 :test #'equal))
+                              :do (change-option session id value))
+                        (on-ready session result))
+                       (t
+                        (end-session session "The agent did not open a conversation."
+                                     'error-attribute))))
+               (on-failed-start session "The new conversation")))
 
 (defun on-ready (session result)
-  (setf (session-modes session) (ref result "modes" "availableModes")
+  (setf (session-modes session) (ref-list result "modes" "availableModes")
         (session-mode session) (ref result "modes" "currentModeId")
-        (session-options session) (ref result "configOptions")
+        (session-options session) (ref-list result "configOptions")
         (session-state session) :ready)
   (send-waiting session))
 
@@ -665,7 +877,8 @@ START opens a new conversation or an old one, when the agent is ready."
                                (session-name session)))
      (start-new session))
     ((not (ref (session-capabilities session) "sessionCapabilities" "list"))
-     (add-note session (format nil "~A does not say which old conversations it has. This is a new one."
+     (add-note session
+               (format nil "~A does not say which old conversations it has. This is a new one."
                                (session-name session)))
      (start-new session))
     (t
@@ -676,20 +889,24 @@ START opens a new conversation or an old one, when the agent is ready."
     (or (null directory)
         (equal (real-path directory) (real-path (cwd (session-directory session)))))))
 
-(defun get-old-sessions (session next-page found)
+(defparameter *most-pages* 20
+  "Pages that are asked for in a row. Some agents never say that they ended.")
+
+(defun get-old-sessions (session next-page found &optional (pages *most-pages*))
   (list-sessions (session-agent session) (session-directory session) next-page
                  (lambda (result)
                    (let ((found (append found
                                         (remove-if-not (lambda (info)
                                                          (same-directory-p session info))
-                                                       (ref result "sessions"))))
+                                                       (ref-list result "sessions"))))
                          (following (ref result "nextCursor")))
-                     (cond ((and following (not (equal following next-page)) (<= (length found) *page*))
-                            (get-old-sessions session following found))
+                     (cond ((and following (plusp pages) (<= (length found) *page*))
+                            (get-old-sessions session following found (1- pages)))
                            (found
-                            (ask-which session (newest-first found) following))
+                            (ask-which session (newest-first found)
+                                       (and (plusp pages) following)))
                            (t
-                            (add-note session "There are no old conversations here. This is a new one.")
+                            (add-note session "There are no old conversations here. This is new.")
                             (start-new session)))))
                  (lambda (code message data)
                    (funcall (on-error session "The list of conversations") code message data)
@@ -772,7 +989,9 @@ START opens a new conversation or an old one, when the agent is ready."
   (ecase (session-state session)
     (:closed (editor-error "This conversation has ended"))
     ((:starting :working)
-     (alexandria:appendf (session-waiting session) (list (cons text blocks))))
+     (alexandria:appendf (session-waiting session) (list (cons text blocks)))
+     (message "Waiting for ~A: ~A" (session-name session)
+              (text-of (one-line text))))
     (:ready
      (send-now session text blocks))))
 
@@ -786,13 +1005,19 @@ START opens a new conversation or an old one, when the agent is ready."
   (when (session-waiting session)
     (let ((texts (append (mapcar #'car (session-waiting session))
                          (unless (string= "" (input-string session))
-                           (list (input-string session))))))
+                           (list (input-string session)))))
+          (blocks (mapcan (lambda (entry) (copy-list (cdr entry)))
+                          (session-waiting session))))
       (setf (session-waiting session) '())
+      (when blocks
+        (alexandria:appendf (session-draft-blocks session) blocks)
+        (add-note session "The selected text goes with your next message."))
       (set-input session (format nil "~{~A~^~%~}" texts)))))
 
 (defun send-now (session text blocks)
   (setf (session-state session) :working
         (session-cancelled-p session) nil
+        (session-muted-p session) nil
         (session-plan session) nil)
   (let ((point (session-output-point session))
         (turn (incf (session-turn session))))
@@ -814,6 +1039,8 @@ START opens a new conversation or an old one, when the agent is ready."
 
 (defun on-turn-end (session turn reason)
   ;; The answer to a turn that the user abandoned comes late, or never.
+  (when (= (1+ turn) (session-turn session))
+    (setf (session-muted-p session) nil))
   (when (= turn (session-turn session))
     (when (eq :working (session-state session))
       (setf (session-state session) :ready
@@ -834,16 +1061,21 @@ START opens a new conversation or an old one, when the agent is ready."
 
 (defun cancel-turn (session)
   "Ask the agent to stop. The second time, stop waiting for it."
-  (unless (eq :working (session-state session))
+  (when (member (session-state session) '(:ready :closed))
     (editor-error "~A is not working" (session-name session)))
   (return-waiting session)
-  (cond ((session-cancelled-p session)
+  (cond ((eq :starting (session-state session))
+         (if (session-questions session)
+             (cancel-questions session)
+             (end-session session "You stopped it before it was ready.")))
+        ((session-cancelled-p session)
          (incf (session-turn session))
          (cancel-questions session)
          (mark-unfinished-tools session "stopped")
-         (add-note session (format nil "~A did not confirm that it stopped. It may still be working."
+         (add-note session (format nil "~A did not say that it stopped. It may still be working."
                                    (session-name session)))
          (setf (session-cancelled-p session) nil
+               (session-muted-p session) t
                (session-state session) :ready))
         (t
          (setf (session-cancelled-p session) t)

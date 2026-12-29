@@ -16,12 +16,12 @@ Version 0.2, new and lightly used. Please report what breaks.
 - Shows each tool call, with a diff of every edit.
 - Shows the whole command or change when the agent asks for permission.
 - Gives the agent the text of your open buffers, saved or not, and updates them when it writes.
-- Asks before the agent uses the editor to read or write outside the project, or to write files such as =.git/= and agent settings.
+- Asks before the agent uses the editor to read or write outside the project, or to write files that can run commands: =.git/=, shell startup files, CI and agent settings. In your home folder, or above it, it asks for every file.
 
 An agent is a program with your own permissions. The last point covers what it does /through the editor/; what it does by itself depends on the agent and its mode.
 
 *** Ask about a piece of code
-Select it, then =M-x acp-send-region=.
+Select it, then =M-x acp-send-region=. It goes to the conversation of the same project.
 
 [[file:demo/out/ask-dark.gif]]
 
@@ -60,7 +60,7 @@ and add this to =init.lisp=:
 ** Use
 =M-x acp= starts a conversation about the current project. =M-x acp-resume= continues an old one: the agent keeps them, so you also see those that you had in its terminal program.
 
-You can send a message while the agent works. It waits its turn, and comes back to you if you stop the agent.
+You can send a message while the agent works. It waits its turn, and comes back to you if you stop the agent. While there is a question, answer it first.
 
 | Key               |                                                                  |
 |-------------------+------------------------------------------------------------------|

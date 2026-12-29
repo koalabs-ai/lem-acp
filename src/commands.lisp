@@ -12,10 +12,6 @@
   "The agents M-x acp offers: (name program argument...).
 Only the ones that are installed are shown.")
 
-(defvar *options* '()
-  "Settings for new conversations: ((agent (option . value)...)...).
-For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the names.")
-
 (define-major-mode acp-mode ()
     (:name "ACP"
      :keymap *acp-mode-keymap*)
@@ -27,6 +23,7 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
 (define-key *acp-mode-keymap* "Return" 'acp-return)
 (define-key *acp-mode-keymap* "M-Return" 'acp-newline)
 (define-key *acp-mode-keymap* "C-j" 'acp-newline)
+(define-key *acp-mode-keymap* "C-a" 'acp-beginning-of-line)
 (define-key *acp-mode-keymap* "M-p" 'acp-previous-input)
 (define-key *acp-mode-keymap* "M-n" 'acp-next-input)
 (define-key *acp-mode-keymap* "C-c C-c" 'acp-cancel)
@@ -54,7 +51,7 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
   (let ((sessions (open-sessions)))
     (dolist (session sessions)
       (setf (session-state session) :closed))
-    (stop-agents-now (remove nil (mapcar #'session-agent sessions)))))
+    (stop-agents-now (running-agents))))
 
 (add-hook *exit-editor-hook* 'close-all-sessions)
 
@@ -80,9 +77,17 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
   (remove-if-not (lambda (agent) (exist-program-p (second agent))) *agents*))
 
 (defun project-directory ()
-  (let ((directory (buffer-directory)))
+  "The project of the current buffer, or its own folder if there is none."
+  (let* ((directory (buffer-directory))
+         (root (lem-core/commands/project:find-root directory)))
     (uiop:native-namestring
-     (or (lem-core/commands/project:find-root directory) directory))))
+     ;; Without a project FIND-ROOT gives a folder far above, just below the home.
+     (if (and root
+              (or (lem-core/commands/project::directory-root-p root)
+                  (lem-core/commands/project::file-root-p root)
+                  (probe-file (merge-pathnames ".git" root)))) ; a file in a worktree
+         root
+         directory))))
 
 (defun start-conversation (start)
   (let* ((directory (project-directory))
@@ -106,18 +111,29 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
 
 (define-command acp-return () ()
   "Send the message, or press the button under the cursor."
-  (let* ((session (current-session))
-         (button (when (point< (current-point) (session-input-point session))
-                   (lem/button:button-at (current-point)))))
-    (if button
-        (lem/button:button-action button)
+  (let ((session (current-session)))
+    (if (point< (current-point) (session-input-point session))
+        (let ((button (lem/button:button-at (current-point))))
+          (if button
+              (lem/button:button-action button)
+              ;; Reading, not writing: sending a half-written message would be a surprise.
+              (buffer-end (current-point))))
         (let ((text (string-trim '(#\Space #\Newline #\Tab) (input-string session))))
-          (cond ((string/= "" text)
-                 (send-prompt session text)
-                 (lem/common/history:add-history (session-history session) text)
-                 (set-input session ""))
+          (cond ((and (session-questions session) (string/= "" text))
+                 (editor-error "Answer the question first, with C-c C-a"))
                 ((session-questions session)
-                 (acp-answer)))))))
+                 (acp-answer))
+                ((string/= "" text)
+                 (send-prompt session text (shiftf (session-draft-blocks session) '()))
+                 (lem/common/history:add-history (session-history session) text)
+                 (set-input session "")))))))
+
+(define-command acp-beginning-of-line () ()
+  "Go to the start of the line, or of the message on its first line."
+  (let ((start (session-input-point (current-session))))
+    (if (same-line-p (current-point) start)
+        (move-point (current-point) start)
+        (line-start (current-point)))))
 
 (define-command acp-newline () ()
   "Add a line to the message."
@@ -133,15 +149,20 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
          (question (or (first (session-questions session))
                        (editor-error "There is no question to answer")))
          (options (question-options question))
+         (text (question-text question))
          (character (prompt-for-character
-                     (format nil "~{~A~^  ~} "
+                     (format nil "~A~%~{~A~^  ~} "
+                             text
                              (loop :for option :in options
                                    :for number :from 1
                                    :collect (format nil "[~D] ~A" number (option-label option))))))
          (number (digit-char-p character)))
-    (if (and number (<= 1 number (length options)))
-        (answer session question (nth (1- number) options))
-        (message "Not answered"))))
+    (cond ((not (string= text (question-text question)))
+           (message "The question changed. Read it again"))
+          ((and number (<= 1 number (length options)))
+           (answer session question (nth (1- number) options)))
+          (t
+           (message "Not answered")))))
 
 (defun choose-entry (prompt entries id-key)
   "Let the user pick one of ENTRIES, JSON objects with a name, and return its ID-KEY."
@@ -231,26 +252,38 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
                  (format nil "file://~A#L~D-L~D"
                          (uiop:native-namestring (buffer-filename buffer))
                          (line-number-at-point start)
-                         (line-number-at-point end))
+                         ;; A whole line ends at the start of the next one.
+                         (if (and (start-line-p end) (point< start end))
+                             (1- (line-number-at-point end))
+                             (line-number-at-point end)))
                  (format nil "buffer:~A" (buffer-name buffer)))))
     (if (session-embedded-context-p session)
         (object "type" "resource" "resource" (object "uri" uri "text" text))
         (object "type" "text" "text" (format nil "~A~%```~%~A~%```" uri text)))))
 
+(defun choose-session ()
+  "The conversation of the current project, or one that the user picks."
+  (let* ((sessions (or (open-sessions)
+                       (editor-error "There is no conversation. Start one with M-x acp")))
+         (directory (project-directory))
+         (here (remove directory sessions :key #'session-directory :test-not #'equal)))
+    (flet ((label (session)
+             (format nil "~A  ~A" (buffer-name (session-buffer session))
+                     (session-directory session))))
+      (cond ((null (rest sessions)) (first sessions))
+            ((and here (null (rest here))) (first here))
+            (t
+             (let ((name (choose "Conversation: " (mapcar #'label sessions))))
+               (find name sessions :key #'label :test #'equal)))))))
+
 (define-command acp-send-region (start end) (:region)
   "Ask the agent about the selected text."
-  (let* ((buffer (current-buffer))
-         (sessions (or (open-sessions)
-                       (editor-error "There is no conversation. Start one with M-x acp")))
-         (session (if (rest sessions)
-                      (let ((name (choose "Conversation: "
-                                          (mapcar (lambda (session)
-                                                    (buffer-name (session-buffer session)))
-                                                  sessions))))
-                        (buffer-session (get-buffer name)))
-                      (first sessions)))
-         (block (region-block session buffer start end))
-         (text (prompt-for-string "About this text: ")))
+  (let* ((session (choose-session))
+         (block (region-block session (current-buffer) start end))
+         (text (string-trim " " (prompt-for-string
+                                 (format nil "Ask ~A about this text: " (session-name session))))))
+    (when (string= "" text)
+      (editor-error "Nothing was sent"))
     (send-prompt session text (list block))
     (pop-to-buffer (session-buffer session))))
 
@@ -266,8 +299,4 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
 
 (define-command acp-quit () ()
   "End the conversation. Its text stays in the buffer."
-  (let ((session (current-session)))
-    (when (session-open-p session)
-      (cancel-questions session)
-      (add-note session "You ended the conversation.")
-      (close-session session))))
+  (end-session (current-session) "You ended the conversation."))

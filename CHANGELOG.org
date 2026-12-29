@@ -1,6 +1,17 @@
 * Changelog
 
 ** 0.2.0
+Update from 0.1: everything in your =init.lisp= works as before.
+
+Security, all of it also in 0.1:
+- A symbolic link to a file that does not exist let the agent write outside the project, or in =.git/hooks=, without a question.
+- A path with a control character could pass for one that is not protected.
+- A permission question could hide a part of the command: with empty lines or spaces, with invisible characters, or in arguments that were not shown.
+- Allowing to read a folder also allowed to write in it. Now they are two permissions.
+- More protected names: shell startup files, =.github=, =.husky=, =.ssh=, =opencode.json= and others.
+- Without a project, the folder of the conversation could be one far above. Now it is the one of the file.
+- Pipes, devices and huge files are not read: they could stop the editor.
+
 New:
 - =M-x acp-resume= continues an old conversation of the project.
 - =C-c C-s= changes the model, the effort and the other settings of the agent. =lem-acp:*options*= sets them for new conversations.
@@ -8,6 +19,13 @@ New:
 - The modeline shows the model and how full the context is. A message says when an agent finishes out of sight.
 
 Fixed:
+- A write without text emptied the file. In files with Windows line ends, a write doubled them.
+- Return sent a half-written message while you were reading above it.
+- Undo works in the message that you write, and Backspace cannot break the prompt.
+- When an agent fails to start, stops or exits, the messages that were waiting come back, with the selected text.
+- An agent that exits and leaves another program running is noticed.
+- =C-c C-a= shows what you are answering.
+- Loading lem-acp again keeps your settings.
 - The mode could not be changed in agents that offer it as a setting, such as OpenCode.
 - An agent that does not stop: the second =C-c C-c= gives you the chat back.
 - An agent that does not read its input cannot stop the editor.

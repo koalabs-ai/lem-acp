@@ -126,3 +126,26 @@
                                                             (incf exits)))))
     (ok (< (- (get-internal-real-time) start) (* 3 internal-time-units-per-second)))
     (ok (wait-until (lambda () (= 2 exits))))))
+
+(deftest lines-that-could-break-the-reader
+  (ok (null (lem-acp/client::parse-message (make-string 200000 :initial-element #\[))))
+  (ok (lem-acp/client::parse-message (format nil "{\"a\":\"~A\"}" (make-string 1000 :initial-element #\[))))
+  (testing "half a character"
+    (ok (equal (ref (lem-acp/client::parse-message "{\"a\":\"x\\ud83c\"}") "a")
+               (format nil "x~A" (code-char #xFFFD))))
+    (ok (equal (ref (lem-acp/client::parse-message "{\"a\":\"\\ud83c\\udf89\"}") "a")
+               (string (code-char #x1F389))))
+    (ok (equal (ref (lem-acp/client::parse-message "{\"a\":\"\\\\ud83c\"}") "a") "\\ud83c"))))
+
+(deftest an-agent-that-leaves-a-program-running
+  (let ((exit nil))
+    (start-agent '("sh" "-c" "sleep 5 & exit 3")
+                 :on-exit (lambda (code) (setf exit (list code))))
+    (ok (wait-until (lambda () exit)))
+    (ok (equal '(3) exit))))
+
+(deftest an-agent-that-refuses-to-end
+  (let ((agent (start-agent '("sh" "-c" "trap '' TERM; while :; do sleep 0.1; done"))))
+    (ok (member agent (running-agents)))
+    (stop-agents-now (list agent))
+    (ok (wait-until (lambda () (not (member agent (running-agents))))))))

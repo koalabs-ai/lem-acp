@@ -17,6 +17,7 @@
    :acp-resume
    :acp-return
    :acp-newline
+   :acp-beginning-of-line
    :acp-cancel
    :acp-answer
    :acp-set-mode
@@ -59,22 +60,43 @@
   "VALUE as a string. Agents sometimes send a number or a list where text goes."
   (cond ((null value) "")
         ((stringp value) value)
+        ((or (hash-table-p value) (consp value))
+         (or (ignore-errors (to-json value)) "?"))
         (t (princ-to-string value))))
+
+(defun deceptive-p (character)
+  "True for characters that are not seen, or that change the order of the others."
+  (let ((code (char-code character)))
+    (or (= code #x200B) (= code #xFEFF)
+        (<= #x202A code #x202E)
+        (<= #x2060 code #x2069)
+        (<= #xE0000 code #xE007F))))
+
+(defun visible (value)
+  "VALUE as a string, with the code of its deceptive characters in their place."
+  (let ((string (text-of value)))
+    (if (find-if #'deceptive-p string)
+        (with-output-to-string (out)
+          (loop :for character :across string
+                :do (if (deceptive-p character)
+                        (format out "<U+~4,'0X>" (char-code character))
+                        (write-char character out))))
+        string)))
 
 (defun lines (string)
   "STRING as a list of lines, without the empty one after a final newline."
-  (let ((lines (uiop:split-string (text-of string) :separator '(#\Newline))))
+  (let ((lines (uiop:split-string (visible string) :separator '(#\Newline))))
     (if (equal (first (last lines)) "")
         (butlast lines)
         lines)))
 
 (defun one-line (string)
   (substitute #\Space #\Newline (string-trim '(#\Space #\Newline #\Return #\Tab)
-                                             (text-of string))))
+                                             (visible string))))
 
 ;;; Diff
 
-(defparameter *diff-context* 2
+(defvar *diff-context* 2
   "Unchanged lines shown around a change.")
 
 (defparameter *diff-limit* 1000000

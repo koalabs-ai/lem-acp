@@ -5,11 +5,17 @@
 
 (in-package :lem-acp)
 
-(defparameter *protected-names*
-  '(".git" ".claude" ".codex" ".cursor" ".gemini" ".opencode" ".vscode" ".zed" ".lem"
-    ".mcp.json" "mcp.json" ".envrc")
+(defvar *protected-names*
+  '(".git" ".claude" ".claude.json" ".codex" ".cursor" ".gemini" ".opencode" "opencode.json"
+    "opencode.jsonc" ".vscode" ".zed" ".lem" ".mcp.json" "mcp.json" ".envrc"
+    ".github" ".githooks" ".husky" ".devcontainer" ".gitconfig" ".gitmodules" ".ssh"
+    ".profile" ".bashrc" ".bash_profile" ".bash_login" ".zshrc" ".zshenv" ".zprofile"
+    ".dir-locals.el")
   "Writing to a path with one of these names always asks first.
 These files can run commands or change what an agent may do.")
+
+(defparameter *largest-file* 20000000
+  "Bytes of a file that an agent can read through the editor.")
 
 (defun parent-of (path)
   (let ((slash (position #\/ path :from-end t)))
@@ -17,26 +23,46 @@ These files can run commands or change what an agent may do.")
         "/"
         (subseq path 0 slash))))
 
+(defun link-target (path)
+  "Where the symbolic link PATH points, or NIL if it is not one."
+  (ignore-errors (sb-posix:readlink path)))
+
 (defun real-path (path)
-  "The absolute PATH without symbolic links. The file does not need to exist.
-NIL when PATH is relative or goes up with '..'."
-  (when (and (plusp (length path))
+  "The absolute PATH without symbolic links. The file does not need to exist, and
+neither does what a link points to. NIL when PATH is not acceptable: relative, going
+up with '..', or with control characters, which the system reads in another way.
+The second value is every name on the way, those of the links too."
+  (when (and (stringp path)
+             (plusp (length path))
              (char= #\/ (char path 0))
-             (not (member ".." (uiop:split-string path :separator "/") :test #'string=)))
-    (labels ((resolve (path)
-               (let ((found (ignore-errors
-                             (probe-file (uiop:parse-native-namestring path)))))
-                 (cond (found
-                        (string-right-trim "/" (uiop:native-namestring found)))
-                       ((string= path "/")
-                        "")
-                       (t
-                        (format nil "~A/~A"
-                                (resolve (parent-of path))
-                                (subseq path (1+ (position #\/ path :from-end t)))))))))
-      (let* ((trimmed (string-right-trim "/" path))
-             (resolved (if (string= trimmed "") "" (resolve trimmed))))
-        (if (string= resolved "") "/" resolved)))))
+             (notany (lambda (character) (or (< (char-code character) 32)
+                                             (= (char-code character) 127)))
+                     path))
+    (let ((todo (uiop:split-string path :separator "/"))
+          (done '())
+          (names '())
+          (links 0))
+      (unless (member ".." todo :test #'string=)
+        (loop :while todo
+              :do (let ((name (pop todo)))
+                    (cond ((or (string= name "") (string= name ".")))
+                          ((string= name "..") ; inside a link
+                           (pop done))
+                          (t
+                           (push name names)
+                           (let ((target (link-target
+                                          (format nil "~{/~A~}" (reverse (cons name done))))))
+                             (cond ((null target)
+                                    (push name done))
+                                   ((< 40 (incf links)) ; they go around
+                                    (return-from real-path nil))
+                                   (t
+                                    (when (uiop:string-prefix-p "/" target)
+                                      (setf done '()))
+                                    (setf todo (append (uiop:split-string target :separator "/")
+                                                       todo)))))))))
+        (values (if done (format nil "~{/~A~}" (reverse done)) "/")
+                names)))))
 
 (defun inside-p (path directory)
   "True when the real PATH is DIRECTORY or is below it."
@@ -45,8 +71,15 @@ NIL when PATH is relative or goes up with '..'."
         (alexandria:starts-with-subseq (concatenate 'string directory "/") path))))
 
 (defun protected-p (path)
-  (intersection (uiop:split-string path :separator "/") *protected-names*
-                :test #'string-equal))
+  "True when PATH, or a link on its way, has a protected name."
+  (multiple-value-bind (real names) (real-path path)
+    (declare (ignore real))
+    (intersection names *protected-names* :test #'string-equal)))
+
+(defun too-wide-p (directory)
+  "True when DIRECTORY contains the home of the user: it is not one project."
+  (inside-p (real-path (uiop:native-namestring (user-homedir-pathname)))
+            directory))
 
 (defun buffer-of-file (path)
   "The open buffer that visits the real PATH, or NIL."
@@ -81,20 +114,33 @@ NIL when PATH is relative or goes up with '..'."
 
 (define-condition file-does-not-exist (error) ())
 
+(defun check-regular-file (path)
+  "Signal an error if PATH is there and is not a file with text, such as a pipe."
+  (let ((status (ignore-errors (sb-posix:stat path))))
+    (when status
+      (unless (= sb-posix:s-ifreg (logand sb-posix:s-ifmt (sb-posix:stat-mode status)))
+        (error "Not a regular file: ~A" path))
+      (when (< *largest-file* (sb-posix:stat-size status))
+        (error "Too large to read through the editor: ~A" path)))
+    status))
+
 (defun read-text (path &optional line limit)
   (let ((buffer (buffer-of-file path)))
     ;; Agents read before they create a file, and need to know that it is not there.
-    (unless (or buffer (probe-file (uiop:parse-native-namestring path)))
+    (unless (or buffer (check-regular-file path))
       (error 'file-does-not-exist))
     (slice-lines (if buffer
                      (buffer-text buffer)
                      (uiop:read-file-string (uiop:parse-native-namestring path)
-                                            :external-format :utf-8))
-                 line limit)))
+                                            :external-format '(:utf-8 :replacement #\?)))
+                 (and (integerp line) line)
+                 (and (integerp limit) limit))))
 
 (defun write-text (path text)
   (let ((buffer (buffer-of-file path))
         (pathname (uiop:parse-native-namestring path)))
+    (check-type text string)
+    (check-regular-file path)
     (ensure-directories-exist pathname)
     (if buffer
         (write-buffer buffer text)
@@ -105,8 +151,18 @@ NIL when PATH is relative or goes up with '..'."
           (write-string text out)))
     (values)))
 
+(defun remove-returns (text)
+  "TEXT with its lines ended only by #\\Newline."
+  (with-output-to-string (out)
+    (loop :for (character next) :on (coerce text 'list)
+          :unless (and (eql character #\Return) (eql next #\Newline))
+            :do (write-char character out))))
+
 (defun write-buffer (buffer text)
   "Replace the text of BUFFER and save it. It can be undone like any edit."
+  (when (eq :crlf (ignore-errors (encoding-end-of-line (buffer-encoding buffer))))
+    ;; Saving adds the #\Return to every line.
+    (setf text (remove-returns text)))
   (let ((line (line-number-at-point (buffer-point buffer)))
         (column (point-charpos (buffer-point buffer)))
         (*inhibit-read-only* t))

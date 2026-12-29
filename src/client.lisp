@@ -17,6 +17,8 @@
    :start-agent
    :stop-agent
    :stop-agents-now
+   :running-agents
+   :ref-list
    :agent-alive-p
    :agent-log
    :request
@@ -72,19 +74,66 @@ It never travels on the wire.")
                            (gethash key object))))
   object)
 
+(defun ref-list (object &rest keys)
+  "Like REF, for a list of objects. What is not an object is left out."
+  (let ((value (apply #'ref object keys)))
+    (when (listp value)
+      (remove-if-not #'hash-table-p value))))
+
 (defun to-json (value)
   "VALUE as JSON on a single line."
   (with-output-to-string (out)
     (yason:encode value (yason:make-json-output-stream out :indent nil))))
 
+(defparameter *deepest* 500
+  "Objects inside objects that are accepted. The parser would exhaust the stack.")
+
+(defun too-deep-p (line)
+  (let ((depth 0) (stringp nil) (escapedp nil))
+    (loop :for character :across line
+          :do (cond (escapedp (setf escapedp nil))
+                    (stringp (case character
+                               (#\\ (setf escapedp t))
+                               (#\" (setf stringp nil))))
+                    (t (case character
+                         (#\" (setf stringp t))
+                         ((#\[ #\{) (when (< *deepest* (incf depth))
+                                      (return t)))
+                         ((#\] #\}) (decf depth))))))))
+
+(defun repair-surrogates (line)
+  "Replace the halves of characters that some agents leave when they cut a text."
+  (if (not (search "\\ud" line :test #'char-equal))
+      line
+      (let ((line (copy-seq line))
+            (i 0))
+        (flet ((code (i)
+                 (when (and (<= (+ i 6) (length line))
+                            (char= #\\ (char line i))
+                            (char-equal #\u (char line (1+ i))))
+                   (parse-integer line :start (+ i 2) :end (+ i 6) :radix 16 :junk-allowed t))))
+          (loop :while (< i (length line))
+                :do (let ((code (code i)))
+                      (cond ((and code (<= #xD800 code #xDBFF)
+                                  (<= #xDC00 (or (code (+ i 6)) 0) #xDFFF))
+                             (incf i 12))
+                            ((and code (<= #xD800 code #xDFFF))
+                             (replace line "\\ufffd" :start1 i)
+                             (incf i 6))
+                            ((char= #\\ (char line i))
+                             (incf i 2))
+                            (t (incf i))))))
+        line)))
+
 (defun parse-message (line)
   "The JSON object in LINE, or NIL when LINE is something else."
-  (let ((value (ignore-errors
-                (let ((yason:*parse-object-as-alist* nil)
-                      (yason:*parse-json-arrays-as-vectors* nil)
-                      (yason:*parse-json-booleans-as-symbols* nil)
-                      (yason:*parse-json-null-as-keyword* nil))
-                  (yason:parse line)))))
+  (let ((value (unless (too-deep-p line)
+                 (ignore-errors
+                  (let ((yason:*parse-object-as-alist* nil)
+                        (yason:*parse-json-arrays-as-vectors* nil)
+                        (yason:*parse-json-booleans-as-symbols* nil)
+                        (yason:*parse-json-null-as-keyword* nil))
+                    (yason:parse (repair-surrogates line)))))))
     (when (hash-table-p value)
       value)))
 
@@ -117,7 +166,7 @@ It never travels on the wire.")
    (outbox
     :initform '()
     :accessor agent-outbox
-    :documentation "Lines to write, oldest first. :CLOSE ends the input of the agent.")
+    :documentation "Lines to write, newest first. :CLOSE ends the input of the agent.")
    (outbox-changed
     :initform (bt2:make-condition-variable :name "lem-acp outbox")
     :reader agent-outbox-changed)
@@ -131,10 +180,23 @@ It never travels on the wire.")
    (closed
     :initform nil
     :accessor agent-closed-p)
+   (last-heard
+    :initform 0
+    :accessor agent-last-heard
+    :documentation "When the last message arrived.")
    (log
     :initform '()
     :accessor agent-log-lines
     :documentation "Newest line first.")))
+
+(defvar *running* '()
+  "Agents whose program has not ended, also those that were told to.")
+
+(defvar *running-lock* (bt2:make-lock :name "lem-acp running agents"))
+
+(defun running-agents ()
+  (bt2:with-lock-held (*running-lock*)
+    (copy-list *running*)))
 
 (defun start-agent (command &key directory
                                  (dispatch #'funcall)
@@ -160,6 +222,10 @@ They run where DISPATCH runs them, in the order the messages arrived."
                                :on-notification on-notification
                                :on-request on-request
                                :on-exit on-exit)))
+    (bt2:with-lock-held (*running-lock*)
+      (push agent *running*))
+    (bt2:make-thread (lambda () (watch agent))
+                     :name "lem-acp watcher")
     (bt2:make-thread (lambda () (read-log agent))
                      :name "lem-acp log")
     (bt2:make-thread (lambda () (read-messages agent))
@@ -203,8 +269,13 @@ They run where DISPATCH runs them, in the order the messages arrived."
     (loop :repeat (* 20 seconds)
           :while (running)
           :do (sleep 0.05))
-    (dolist (agent (running))
-      (ignore-errors (uiop:terminate-process (agent-process agent))))))
+    (dolist (urgent '(nil t))
+      (when (running)
+        (dolist (agent (running))
+          (ignore-errors (uiop:terminate-process (agent-process agent) :urgent urgent)))
+        (loop :repeat 10
+              :while (running)
+              :do (sleep 0.05))))))
 
 (defun dispatch (agent function)
   (funcall (agent-dispatch agent) function))
@@ -225,38 +296,64 @@ They run where DISPATCH runs them, in the order the messages arrived."
   (ignore-errors (read-line stream nil nil)))
 
 (defun read-log (agent)
-  (loop :with stream := (uiop:process-info-error-output (agent-process agent))
-        :for line := (read-line-or-nil stream)
-        :while line
-        :do (add-to-log agent line)))
+  (let ((stream (uiop:process-info-error-output (agent-process agent))))
+    (loop :for line := (read-line-or-nil stream)
+          :while line
+          :do (add-to-log agent line))
+    (ignore-errors (close stream))))
 
 (defun read-messages (agent)
-  (loop :with stream := (uiop:process-info-output (agent-process agent))
-        :for line := (read-line-or-nil stream)
-        :while line
-        :do (let ((message (parse-message line)))
-              (if message
-                  (receive agent message)
-                  ;; Some agents print banners or warnings here. Not fatal.
-                  (unless (string= "" (string-trim '(#\Space #\Tab #\Return) line))
-                    (add-to-log agent line)))))
+  (let ((stream (uiop:process-info-output (agent-process agent))))
+    (loop :for line := (read-line-or-nil stream)
+          :while line
+          :do (setf (agent-last-heard agent) (get-internal-real-time))
+              (let ((message (parse-message line)))
+                (if message
+                    (receive agent message)
+                    ;; Some agents print banners or warnings here. Not fatal.
+                    (unless (string= "" (string-trim '(#\Space #\Tab #\Return) line))
+                      (add-to-log agent (subseq line 0 (min 1000 (length line))))))))
+    (ignore-errors (close stream))
+    (finish agent)))
+
+(defun watch (agent)
+  "Notice that the program ended. Its output can stay open after that, if it left
+another program running."
+  (ignore-errors (uiop:wait-process (agent-process agent)))
+  (bt2:with-lock-held (*running-lock*)
+    (setf *running* (remove agent *running*)))
+  (let ((end (get-internal-real-time)))
+    (loop :until (or (agent-closed-p agent)
+                     (< internal-time-units-per-second
+                        (- (get-internal-real-time) (max end (agent-last-heard agent)))))
+          :do (sleep 0.1)))
   (finish agent))
 
 (defun finish (agent)
+  "Tell everybody, once, that there will be no more messages."
   (let ((waiting '())
-        (code (ignore-errors (uiop:wait-process (agent-process agent)))))
-    (bt2:with-lock-held ((agent-lock agent))
-      (setf (agent-closed-p agent) t)
-      (maphash (lambda (id callbacks) (push (cons id callbacks) waiting))
-               (agent-pending agent))
-      (clrhash (agent-pending agent)))
-    (loop :for (nil . (nil . on-error)) :in (sort waiting #'< :key #'car)
-          :do (let ((on-error on-error))
-                (dispatch agent
-                          (lambda ()
-                            (funcall on-error +connection-closed+ "The agent exited" nil)))))
-    (put-in-outbox agent :close)
-    (dispatch agent (lambda () (funcall (agent-on-exit agent) code)))))
+        (process (agent-process agent)))
+    (when (bt2:with-lock-held ((agent-lock agent))
+            (unless (agent-closed-p agent)
+              (setf (agent-closed-p agent) t)
+              (maphash (lambda (id callbacks) (push (cons id callbacks) waiting))
+                       (agent-pending agent))
+              (clrhash (agent-pending agent))
+              t))
+      ;; Without output it is of no use, even if it did not end.
+      (loop :repeat 20
+            :while (uiop:process-alive-p process)
+            :do (sleep 0.05))
+      (let ((code (if (uiop:process-alive-p process)
+                      (progn (stop-agent agent) nil)
+                      (ignore-errors (uiop:wait-process process)))))
+        (loop :for (nil . (nil . on-error)) :in (sort waiting #'< :key #'car)
+              :do (let ((on-error on-error))
+                    (dispatch agent
+                              (lambda ()
+                                (funcall on-error +connection-closed+ "The agent exited" nil)))))
+        (put-in-outbox agent :close)
+        (dispatch agent (lambda () (funcall (agent-on-exit agent) code)))))))
 
 (defun receive (agent message)
   (multiple-value-bind (id idp) (gethash "id" message)
@@ -275,6 +372,8 @@ They run where DISPATCH runs them, in the order the messages arrived."
              (receive-response agent id message))))))
 
 (defun receive-response (agent id message)
+  (when (stringp id) ; it was a number when it left
+    (setf id (parse-integer id :junk-allowed t)))
   (let ((callbacks (bt2:with-lock-held ((agent-lock agent))
                      (prog1 (gethash id (agent-pending agent))
                        (remhash id (agent-pending agent)))))
@@ -286,31 +385,35 @@ They run where DISPATCH runs them, in the order the messages arrived."
                       (lambda ()
                         (funcall on-error
                                  (ref failure "code")
-                                 (or (ref failure "message") "Unknown error")
+                                 (or (ref failure "message")
+                                     (if (stringp failure) failure "Unknown error"))
                                  (ref failure "data")))
                       (lambda ()
                         (funcall on-result (ref message "result")))))))))
 
 (defun put-in-outbox (agent item)
   (bt2:with-lock-held ((agent-lock agent))
-    (setf (agent-outbox agent) (append (agent-outbox agent) (list item)))
+    (push item (agent-outbox agent))
     (bt2:condition-notify (agent-outbox-changed agent))))
 
 (defun write-messages (agent)
   "Write what is in the outbox. In its own thread: an agent that does not read
 would otherwise stop the editor as soon as the pipe is full."
-  (loop :with stream := (uiop:process-info-input (agent-process agent))
-        :for item := (bt2:with-lock-held ((agent-lock agent))
-                       (loop :until (agent-outbox agent)
-                             :do (bt2:condition-wait (agent-outbox-changed agent)
-                                                     (agent-lock agent)))
-                       (pop (agent-outbox agent)))
-        :until (eq item :close)
-        ;; A closed agent is not an error here: ON-EXIT reports it.
-        :do (ignore-errors
-             (write-line item stream)
-             (finish-output stream))
-        :finally (ignore-errors (close stream))))
+  (let ((stream (uiop:process-info-input (agent-process agent))))
+    (loop :for items := (bt2:with-lock-held ((agent-lock agent))
+                          (loop :until (agent-outbox agent)
+                                :do (bt2:condition-wait (agent-outbox-changed agent)
+                                                        (agent-lock agent)))
+                          (nreverse (shiftf (agent-outbox agent) '())))
+          ;; A closed agent is not an error here: ON-EXIT reports it.
+          :do (ignore-errors
+               (dolist (item items)
+                 (when (eq item :close)
+                   (return))
+                 (write-line item stream))
+               (finish-output stream))
+          :until (member :close items))
+    (ignore-errors (close stream))))
 
 (defun send (agent message)
   "Leave MESSAGE to be written, and return at once."
