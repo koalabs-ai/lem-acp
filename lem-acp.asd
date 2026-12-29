@@ -29,7 +29,9 @@
   :license "MIT"
   :description "Chat with coding agents in Lem through the Agent Client Protocol (ACP)"
   :homepage "https://github.com/koalabs-ai/lem-acp"
-  :depends-on ("lem-acp/client" . #.(unless (find-package :lem) '("lem")))
+  :depends-on ("lem-acp/client" . #.(unless (find-package :lem)
+                                      ;; After 2.3.0 "lem" is the whole program, with its windows
+                                      (list (if (find-system "lem/core" nil) "lem/core" "lem"))))
   :default-component-class file-for-this-lem
   :pathname "src"
   :serial t
