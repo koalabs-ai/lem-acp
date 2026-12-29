@@ -70,18 +70,35 @@
     (or (= code #x200B) (= code #xFEFF)
         (<= #x202A code #x202E)
         (<= #x2060 code #x2069)
-        (<= #xE0000 code #xE007F))))
+        (<= #xE0000 code #xE007F)
+        (mark-p character))))
 
-(defun visible (value)
-  "VALUE as a string, with the code of its deceptive characters in their place."
+(defun mark-p (character)
+  "True for characters that are not seen either, but that some languages and emoji need."
+  (member (char-code character) '(#xAD #x61C #x200C #x200D #x200E #x200F)))
+
+(defun visible (value &key messagep)
+  "VALUE as a string, with the code of its deceptive characters in their place.
+In a message, the marks that languages need stay."
   (let ((string (text-of value)))
-    (if (find-if #'deceptive-p string)
-        (with-output-to-string (out)
-          (loop :for character :across string
-                :do (if (deceptive-p character)
-                        (format out "<U+~4,'0X>" (char-code character))
-                        (write-char character out))))
-        string)))
+    (flet ((hiddenp (character)
+             (and (< 127 (char-code character))
+                  (deceptive-p character)
+                  (not (and messagep (mark-p character))))))
+      (if (find-if #'hiddenp string)
+          (with-output-to-string (out)
+            (loop :for character :across string
+                  :do (if (hiddenp character)
+                          (format out "<U+~4,'0X>" (char-code character))
+                          (write-char character out))))
+          string))))
+
+(defun blank-p (character)
+  "True for every character that looks like a space."
+  (let ((code (char-code character)))
+    (or (member code '(9 13 32 #xA0 #x115F #x1160 #x1680 #x202F #x205F #x2800 #x3000
+                       #x3164 #xFFA0))
+        (<= #x2000 code #x200A))))
 
 (defun lines (string)
   "STRING as a list of lines, without the empty one after a final newline."

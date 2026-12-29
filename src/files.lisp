@@ -9,8 +9,9 @@
   '(".git" ".claude" ".claude.json" ".codex" ".cursor" ".gemini" ".opencode" "opencode.json"
     "opencode.jsonc" ".vscode" ".zed" ".lem" ".mcp.json" "mcp.json" ".envrc"
     ".github" ".githooks" ".husky" ".devcontainer" ".gitconfig" ".gitmodules" ".ssh"
-    ".profile" ".bashrc" ".bash_profile" ".bash_login" ".zshrc" ".zshenv" ".zprofile"
-    ".dir-locals.el")
+    ".profile" ".bashrc" ".bash_profile" ".bash_login" ".bash_logout" ".bash_aliases"
+    ".zshrc" ".zshenv" ".zprofile" ".zlogin" ".zlogout" ".xprofile" ".xinitrc"
+    ".config" ".gitlab-ci.yml" ".circleci" ".dir-locals.el")
   "Writing to a path with one of these names always asks first.
 These files can run commands or change what an agent may do.")
 
@@ -24,14 +25,24 @@ These files can run commands or change what an agent may do.")
         (subseq path 0 slash))))
 
 (defun link-target (path)
-  "Where the symbolic link PATH points, or NIL if it is not one."
-  (ignore-errors (sb-posix:readlink path)))
+  "Where the symbolic link PATH points, or NIL if it is not one.
+Any other problem is an error: a link that cannot be read is not an ordinary file."
+  (handler-case (sb-posix:readlink path)
+    (sb-posix:syscall-error (condition)
+      (unless (member (sb-posix:syscall-errno condition)
+                      (list sb-posix:einval sb-posix:enoent sb-posix:enotdir))
+        (error condition)))))
 
 (defun real-path (path)
   "The absolute PATH without symbolic links. The file does not need to exist, and
 neither does what a link points to. NIL when PATH is not acceptable: relative, going
-up with '..', or with control characters, which the system reads in another way.
+up with '..', with control characters, which the system reads in another way, or with
+a link that cannot be read.
 The second value is every name on the way, those of the links too."
+  (handler-case (resolve-path path)
+    (error () nil)))
+
+(defun resolve-path (path)
   (when (and (stringp path)
              (plusp (length path))
              (char= #\/ (char path 0))
@@ -55,7 +66,7 @@ The second value is every name on the way, those of the links too."
                              (cond ((null target)
                                     (push name done))
                                    ((< 40 (incf links)) ; they go around
-                                    (return-from real-path nil))
+                                    (return-from resolve-path nil))
                                    (t
                                     (when (uiop:string-prefix-p "/" target)
                                       (setf done '()))
@@ -64,16 +75,24 @@ The second value is every name on the way, those of the links too."
         (values (if done (format nil "~{/~A~}" (reverse done)) "/")
                 names)))))
 
-(defun inside-p (path directory)
-  "True when the real PATH is DIRECTORY or is below it."
-  (let ((directory (string-right-trim "/" (or (real-path directory) directory))))
+(defun below-p (path directory)
+  "True when PATH is DIRECTORY or is below it. Both are real."
+  (let ((directory (string-right-trim "/" directory)))
     (or (string= path directory)
         (alexandria:starts-with-subseq (concatenate 'string directory "/") path))))
 
-(defun protected-p (path)
-  "True when PATH, or a link on its way, has a protected name."
+(defun inside-p (path directory)
+  "True when the real PATH is DIRECTORY or is below it."
+  (below-p path (or (real-path directory) directory)))
+
+(defun protected-p (path &optional project)
+  "True when PATH, or a link on its way, has a protected name.
+The names of the folders where PROJECT is do not count for what is inside it."
   (multiple-value-bind (real names) (real-path path)
-    (declare (ignore real))
+    (when (and real project (inside-p real project))
+      (dolist (name (uiop:split-string (real-path project) :separator "/"))
+        (unless (string-equal name ".git")
+          (setf names (remove name names :test #'string= :count 1)))))
     (intersection names *protected-names* :test #'string-equal)))
 
 (defun too-wide-p (directory)
@@ -114,20 +133,20 @@ The second value is every name on the way, those of the links too."
 
 (define-condition file-does-not-exist (error) ())
 
-(defun check-regular-file (path)
+(defun check-regular-file (path &optional largest)
   "Signal an error if PATH is there and is not a file with text, such as a pipe."
   (let ((status (ignore-errors (sb-posix:stat path))))
     (when status
       (unless (= sb-posix:s-ifreg (logand sb-posix:s-ifmt (sb-posix:stat-mode status)))
         (error "Not a regular file: ~A" path))
-      (when (< *largest-file* (sb-posix:stat-size status))
+      (when (and largest (< largest (sb-posix:stat-size status)))
         (error "Too large to read through the editor: ~A" path)))
     status))
 
 (defun read-text (path &optional line limit)
   (let ((buffer (buffer-of-file path)))
     ;; Agents read before they create a file, and need to know that it is not there.
-    (unless (or buffer (check-regular-file path))
+    (unless (or buffer (check-regular-file path *largest-file*))
       (error 'file-does-not-exist))
     (slice-lines (if buffer
                      (buffer-text buffer)

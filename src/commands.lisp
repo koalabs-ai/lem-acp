@@ -76,18 +76,23 @@ Only the ones that are installed are shown.")
 (defun installed-agents ()
   (remove-if-not (lambda (agent) (exist-program-p (second agent))) *agents*))
 
+(defun project-root-p (directory)
+  (or (lem-core/commands/project::directory-root-p directory)
+      (lem-core/commands/project::file-root-p directory)
+      ;; In a worktree of Git it is a file.
+      (probe-file (merge-pathnames ".git" directory))))
+
 (defun project-directory ()
-  "The project of the current buffer, or its own folder if there is none."
-  (let* ((directory (buffer-directory))
-         (root (lem-core/commands/project:find-root directory)))
+  "The project of the current buffer, or its own folder if there is none.
+Lem has FIND-ROOT, but without a project it gives a folder just below the home."
+  (let ((directory (uiop:ensure-directory-pathname (buffer-directory))))
     (uiop:native-namestring
-     ;; Without a project FIND-ROOT gives a folder far above, just below the home.
-     (if (and root
-              (or (lem-core/commands/project::directory-root-p root)
-                  (lem-core/commands/project::file-root-p root)
-                  (probe-file (merge-pathnames ".git" root)))) ; a file in a worktree
-         root
-         directory))))
+     (loop :for parent := directory
+             :then (uiop:pathname-parent-directory-pathname parent)
+           :until (too-wide-p (uiop:native-namestring parent))
+           :when (project-root-p parent)
+             :return parent
+           :finally (return directory)))))
 
 (defun start-conversation (start)
   (let* ((directory (project-directory))
@@ -149,15 +154,15 @@ Only the ones that are installed are shown.")
          (question (or (first (session-questions session))
                        (editor-error "There is no question to answer")))
          (options (question-options question))
-         (text (question-text question))
+         (contents (question-contents question))
          (character (prompt-for-character
                      (format nil "~A~%~{~A~^  ~} "
-                             text
+                             (question-text question)
                              (loop :for option :in options
                                    :for number :from 1
                                    :collect (format nil "[~D] ~A" number (option-label option))))))
          (number (digit-char-p character)))
-    (cond ((not (string= text (question-text question)))
+    (cond ((not (equal contents (question-contents question)))
            (message "The question changed. Read it again"))
           ((and number (<= 1 number (length options)))
            (answer session question (nth (1- number) options)))
