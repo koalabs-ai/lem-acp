@@ -25,6 +25,7 @@ Fixed:
 - When an agent fails to start, stops or exits, the messages that were waiting come back, with the selected text.
 - An agent that exits and leaves another program running is noticed.
 - =C-c C-a= shows what you are answering.
+- Choosing an agent with lem-vertico, or letter by letter, lost some of the names.
 - Loading lem-acp again keeps your settings.
 - The mode could not be changed in agents that offer it as a setting, such as OpenCode.
 - An agent that does not stop: the second =C-c C-c= gives you the chat back.

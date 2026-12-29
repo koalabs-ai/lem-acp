@@ -64,11 +64,19 @@ Only the ones that are installed are shown.")
         (when (and (string/= "" input) found (null (rest found)))
           (first found)))))
 
+(defun complete-choice (input choices)
+  "The CHOICES that contain INPUT, in any case. First those that start with it."
+  (flet ((place (choice) (search input choice :test #'char-equal)))
+    (or (stable-sort (remove-if-not #'place (copy-list choices)) #'<
+                     :key (lambda (choice) (if (eql 0 (place choice)) 0 1)))
+        ;; A copy, because this sorts its list in place and loses a part of it.
+        (completion-strings input (copy-list choices)))))
+
 (defun choose (prompt choices)
   "Let the user pick one of the strings CHOICES."
   (match-choice (prompt-for-string prompt
                                    :completion-function (lambda (input)
-                                                          (completion-strings input choices))
+                                                          (complete-choice input choices))
                                    :test-function (lambda (input) (match-choice input choices))
                                    :history-symbol 'lem-acp)
                 choices))

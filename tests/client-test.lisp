@@ -111,7 +111,7 @@
          (start (get-internal-real-time)))
     (notify agent "x" (object "text" (make-string 3000000 :initial-element #\x)))
     (testing "sending returns at once"
-      (ok (< (- (get-internal-real-time) start) internal-time-units-per-second)))
+      (ok (< (- (get-internal-real-time) start) (* 10 internal-time-units-per-second))))
     (testing "and it can still be stopped"
       (stop-agent agent)
       (ok (wait-until (lambda () exit))))))

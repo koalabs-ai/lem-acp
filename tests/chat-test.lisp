@@ -278,6 +278,13 @@
   (ok (equal (lem-acp::short-name nil) ""))
   (ok (= 24 (length (lem-acp::short-name (make-string 80 :initial-element #\x))))))
 
+(deftest completing-letter-by-letter
+  (let ((choices (list "koa" "claude" "gemini" "goose" "kimi" "opencode")))
+    (dolist (input '("" "o" "op" "ope"))
+      (ok (member "opencode" (lem-acp::complete-choice input choices) :test #'equal))))
+  (ok (equal '("Model" "Session Mode")
+             (lem-acp::complete-choice "mod" '("Effort" "Session Mode" "Model")))))
+
 (deftest choosing
   (let ((choices '("Build" "Plan" "Model 1" "Model 10")))
     (flet ((match (input) (lem-acp::match-choice input choices)))
