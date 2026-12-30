@@ -87,6 +87,12 @@ Keys to start from anywhere (lem-acp takes none by itself):
 (define-key *global-keymap* "C-c r" 'lem-acp:acp-send-region)
 #+end_src
 
+Tools for every agent, as MCP servers (name, program with its full path, arguments):
+
+#+begin_src lisp
+(push '("my-tools" "/home/me/bin/my-tools") lem-acp/client:*mcp-servers*)
+#+end_src
+
 Return makes a new line, and =C-c Return= sends:
 
 #+begin_src lisp

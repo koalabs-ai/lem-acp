@@ -155,3 +155,12 @@
     (start-agent '("sh" "-c" "(for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo hi; sleep 0.5; done) & exit 3")
                  :on-exit (lambda (code) (setf exit (list code))))
     (ok (wait-until (lambda () exit) 6))))
+
+(deftest tool-servers
+  (let ((lem-acp/client:*mcp-servers* '(("tools" "/bin/tools" "--quiet"))))
+    (let ((server (aref (lem-acp/client::mcp-servers) 0)))
+      (ok (equal "tools" (ref server "name")))
+      (ok (equal "/bin/tools" (ref server "command")))
+      (ok (equalp #("--quiet") (ref server "args")))
+      (ok (equalp #() (ref server "env")))))
+  (ok (equalp #() (lem-acp/client::mcp-servers))))

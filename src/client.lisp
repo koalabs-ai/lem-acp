@@ -26,6 +26,7 @@
    :respond
    :respond-error
    ;; protocol
+   :*mcp-servers*
    :+protocol-version+
    :+method-not-found+
    :+invalid-params+
@@ -462,9 +463,21 @@ ON-RESULT is called with the result, or ON-ERROR with (code message data)."
   (let ((trimmed (string-right-trim "/" directory)))
     (if (string= trimmed "") "/" trimmed)))
 
+;; Exported, so that other packages can offer their tools.
+(defvar *mcp-servers* '()
+  "Tool servers for every agent: (name program argument...), with full paths.")
+
+(defun mcp-servers ()
+  (map 'vector
+       (lambda (server)
+         (destructuring-bind (name program &rest arguments) server
+           (object "name" name "command" program
+                   "args" (coerce arguments 'vector) "env" #())))
+       *mcp-servers*))
+
 (defun new-session (agent directory on-result on-error)
   (request agent "session/new"
-           (object "cwd" (cwd directory) "mcpServers" #())
+           (object "cwd" (cwd directory) "mcpServers" (mcp-servers))
            on-result on-error))
 
 (defun list-sessions (agent directory cursor on-result on-error)
@@ -476,13 +489,13 @@ ON-RESULT is called with the result, or ON-ERROR with (code message data)."
 (defun load-session (agent session-id directory on-result on-error)
   "Open an old session. The agent sends its messages again before the result."
   (request agent "session/load"
-           (object "sessionId" session-id "cwd" (cwd directory) "mcpServers" #())
+           (object "sessionId" session-id "cwd" (cwd directory) "mcpServers" (mcp-servers))
            on-result on-error))
 
 (defun resume-session (agent session-id directory on-result on-error)
   "Open an old session without its messages."
   (request agent "session/resume"
-           (object "sessionId" session-id "cwd" (cwd directory) "mcpServers" #())
+           (object "sessionId" session-id "cwd" (cwd directory) "mcpServers" (mcp-servers))
            on-result on-error))
 
 (defun prompt (agent session-id blocks on-result on-error)
