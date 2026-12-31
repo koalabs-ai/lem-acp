@@ -12,6 +12,7 @@
    :object
    :ref
    :to-json
+   :parse-message
    ;; connection
    :agent
    :start-agent
@@ -43,7 +44,8 @@
    :set-option
    :prompt
    :cancel
-   :set-mode))
+   :set-mode
+   :authenticate))
 (in-package :lem-acp/client)
 
 (defconstant +protocol-version+ 1)
@@ -320,7 +322,10 @@ They run where DISPATCH runs them, in the order the messages arrived."
 (defun watch (agent)
   "Notice that the program ended. Its output can stay open after that, if it left
 another program running."
-  (ignore-errors (uiop:wait-process (agent-process agent)))
+  ;; Not UIOP:WAIT-PROCESS: FINISH calls that from another thread, and SBCL's
+  ;; PROCESS-WAIT, run by two threads on one process, closes a descriptor twice.
+  (loop :while (uiop:process-alive-p (agent-process agent))
+        :do (sleep 0.1))
   (bt2:with-lock-held (*running-lock*)
     (setf *running* (remove agent *running*)))
   (let ((end (get-internal-real-time)))
@@ -455,7 +460,10 @@ ON-RESULT is called with the result, or ON-ERROR with (code message data)."
                    "clientCapabilities"
                    (object "fs" (object "readTextFile" 'yason:true
                                         "writeTextFile" 'yason:true)
-                           "terminal" 'yason:false))
+                           "terminal" 'yason:false
+                           ;; Partial: lem-acp shows the command of a "terminal" AuthMethod
+                           ;; for the user to run, but never launches it itself.
+                           "auth" (object "terminal" 'yason:true)))
            on-result on-error))
 
 (defun cwd (directory)
@@ -467,17 +475,18 @@ ON-RESULT is called with the result, or ON-ERROR with (code message data)."
 (defvar *mcp-servers* '()
   "Tool servers for every agent: (name program argument...), with full paths.")
 
-(defun mcp-servers ()
+(defun mcp-servers (&optional extra)
+  "EXTRA, like *MCP-SERVERS*, for one call only: a tool server tied to one session."
   (map 'vector
        (lambda (server)
          (destructuring-bind (name program &rest arguments) server
            (object "name" name "command" program
                    "args" (coerce arguments 'vector) "env" #())))
-       *mcp-servers*))
+       (append *mcp-servers* extra)))
 
-(defun new-session (agent directory on-result on-error)
+(defun new-session (agent directory on-result on-error &key extra)
   (request agent "session/new"
-           (object "cwd" (cwd directory) "mcpServers" (mcp-servers))
+           (object "cwd" (cwd directory) "mcpServers" (mcp-servers extra))
            on-result on-error))
 
 (defun list-sessions (agent directory cursor on-result on-error)
@@ -486,16 +495,16 @@ ON-RESULT is called with the result, or ON-ERROR with (code message data)."
            (object "cwd" (cwd directory) "cursor" (or cursor :omit))
            on-result on-error))
 
-(defun load-session (agent session-id directory on-result on-error)
+(defun load-session (agent session-id directory on-result on-error &key extra)
   "Open an old session. The agent sends its messages again before the result."
   (request agent "session/load"
-           (object "sessionId" session-id "cwd" (cwd directory) "mcpServers" (mcp-servers))
+           (object "sessionId" session-id "cwd" (cwd directory) "mcpServers" (mcp-servers extra))
            on-result on-error))
 
-(defun resume-session (agent session-id directory on-result on-error)
+(defun resume-session (agent session-id directory on-result on-error &key extra)
   "Open an old session without its messages."
   (request agent "session/resume"
-           (object "sessionId" session-id "cwd" (cwd directory) "mcpServers" (mcp-servers))
+           (object "sessionId" session-id "cwd" (cwd directory) "mcpServers" (mcp-servers extra))
            on-result on-error))
 
 (defun prompt (agent session-id blocks on-result on-error)
@@ -517,3 +526,9 @@ ON-RESULT is called with the result, or ON-ERROR with (code message data)."
   (request agent "session/set_config_option"
            (object "sessionId" session-id "configId" option-id "value" value)
            on-result on-error))
+
+(defun authenticate (agent method-id on-result on-error)
+  "Log in with one of the methods that INITIALIZE offered, by its id.
+Only for a method of type \"agent\" (the default): a \"terminal\" one is run by
+the user, outside the protocol."
+  (request agent "authenticate" (object "methodId" method-id) on-result on-error))

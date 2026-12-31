@@ -1,7 +1,19 @@
 (uiop:define-package :lem-acp/tests/chat-test
   (:use :cl :rove :lem-acp :lem-acp/client)
   (:import-from :lem-acp/tests/client-test
-                :*fake-agent*))
+                :*fake-agent*)
+  ;; Shared with other test files, such as review-test.lisp.
+  (:export
+   :call-with-session
+   :with-session
+   :run-events
+   :state-p
+   :asked-p
+   :answer-with
+   :text
+   :shows-p
+   :say
+   :write-file))
 (in-package :lem-acp/tests/chat-test)
 
 ;;; Helpers. The tests play the part of the editor: they run the events that the
@@ -41,7 +53,10 @@
     (lem/common/timer:with-timer-manager (make-instance 'lem-core::lem-timer-manager)
       (uiop:with-temporary-file (:pathname marker)
         (let* ((directory (uiop:ensure-directory-pathname
-                           (format nil "~A-project" (uiop:native-namestring marker))))
+                           ;; A name of its own: two runs at once get the same temporary names,
+                           ;; and the tests also use folders next to this one.
+                           (format nil "~A-~36R-project" (uiop:native-namestring marker)
+                                   (random (expt 36 8) (make-random-state t)))))
                (session nil))
           (ensure-directories-exist directory)
           (unwind-protect
@@ -55,6 +70,14 @@
             (when session
               (lem-acp::close-session session)
               (lem:delete-buffer (lem-acp::session-buffer session)))
+            ;; A write can open a file's own buffer (to show it as hunks): close it
+            ;; too, or its pending hunks would leak into the next test's buffer list.
+            (dolist (buffer (lem:buffer-list))
+              (let ((filename (lem:buffer-filename buffer)))
+                (when (and filename
+                          (lem-acp::inside-p (lem-acp::real-path (uiop:native-namestring filename))
+                                              (uiop:native-namestring (truename directory))))
+                  (lem:delete-buffer buffer))))
             (uiop:delete-directory-tree directory :validate t)))))))
 
 (defmacro with-session ((session &optional (directory (gensym))) &body body)
@@ -66,6 +89,49 @@
   (ensure-directories-exist path)
   (with-open-file (out path :direction :output :if-exists :supersede)
     (write-string text out)))
+
+;;; Helpers that feed SESSION/UPDATE directly, with no agent, and check colours.
+
+(defun with-bare-session (function)
+  "A session with no agent, for feeding notifications straight to ON-NOTIFICATION."
+  (lem-fake-interface:with-fake-interface ()
+    (lem/common/timer:with-timer-manager (make-instance 'lem-core::lem-timer-manager)
+      (let* ((buffer (lem:make-buffer (lem:unique-buffer-name "*fuzz*") :enable-undo-p nil))
+             (session (make-instance 'lem-acp::session :name "fuzz" :directory "/tmp/"
+                                     :buffer buffer :start (constantly nil))))
+        (lem-acp::set-up-buffer session)
+        (unwind-protect (funcall function session)
+          (lem:delete-buffer buffer))))))
+
+(defun feed-chunks (session chunks)
+  (dolist (chunk chunks)
+    (lem-acp::on-notification
+     session "session/update"
+     (object "update" (object "sessionUpdate" "agent_message_chunk"
+                              "content" (object "type" "text" "text" chunk))))))
+
+(defun split-at (text size)
+  "TEXT as a list of chunks of SIZE characters; the last one may be shorter."
+  (loop :with i := 0
+        :while (< i (length text))
+        :collect (subseq text i (min (length text) (+ i size)))
+        :do (incf i size)))
+
+(defun fed-text (input size render)
+  "INPUT fed in chunks of SIZE characters through a fresh, bare session."
+  (with-bare-session
+   (lambda (session)
+     (let ((lem-acp:*render-markdown* render))
+       (feed-chunks session (split-at input size))
+       (lem-acp::finish-markdown-stream session)
+       (text session)))))
+
+(defun attribute-at (session position)
+  "The attribute at POSITION (a character offset from the start of the buffer)."
+  (let ((point (lem:copy-point (lem:buffer-start-point (lem-acp::session-buffer session))
+                               :temporary)))
+    (lem:character-offset point position)
+    (lem:ensure-attribute (lem:text-property-at point :attribute) nil)))
 
 ;;; Tests
 
@@ -129,13 +195,19 @@
     (testing "text outside ASCII"
       (say session "unicode")
       (ok (shows-p session "niño 日本 🎉")))
-    (testing "a tool call is redrawn where it was"
+    (testing "a tool call folds to its one line once it is finished"
       (say session "tool")
       (let ((edit (shows-p session "[done] Edit a.txt"))
-            (change (shows-p session "+ TWO"))
             (after (shows-p session "after the tool")))
-        (ok (and edit change after (< edit change after)))
-        (ok (not (shows-p session "[pending]")))))
+        (ok (and edit after (< edit after)))
+        (ok (not (shows-p session "[pending]")))
+        (ok (not (shows-p session "+ TWO"))))
+      (testing "and a key opens it again"
+        (let ((point (lem:copy-point (lem:buffer-start-point (lem-acp::session-buffer session))
+                                     :temporary)))
+          (lem:character-offset point (shows-p session "[done] Edit a.txt"))
+          (lem-acp::toggle-tool-at-point point))
+        (ok (shows-p session "+ TWO"))))
     (testing "a plan is updated in its place"
       (say session "plan")
       (ok (shows-p session "[x] look"))
@@ -162,6 +234,297 @@
       (ok (signals (lem:insert-string
                     (lem:buffer-start-point (lem-acp::session-buffer session)) "x")
                    'lem:read-only-error)))))
+
+(deftest markdown
+  (with-session (session)
+    (say session "markdown")
+    (ok (shows-p session "# Heading"))
+    (ok (shows-p session "**bold**"))
+    (ok (shows-p session "*em*"))
+    (ok (shows-p session "`code`"))
+    (ok (shows-p session "> a quote"))
+    (testing "a link keeps its text and its address, as one button"
+      (ok (shows-p session "[link](https://example.com/x)")))
+    (testing "a list keeps the marker the agent sent"
+      (ok (shows-p session "- one"))
+      (ok (not (shows-p session (format nil "~A one" (code-char #x2022))))))
+    (testing "a table is aligned with its pipes"
+      (ok (shows-p session "| A"))
+      (ok (shows-p session "| 1")))
+    (testing "a code block keeps its text"
+      (ok (shows-p session "def f():"))
+      (ok (shows-p session "return 1")))
+    (ok (shows-p session "done."))
+    (testing "three characters at a time does not confuse any of it"
+      (ok (< (shows-p session "# Heading") (shows-p session "**bold**")
+             (shows-p session "done."))))
+    (testing "a code span can hold a line break"
+      (say session "multiline-code")
+      (ok (shows-p session (format nil "`co~%de`")))))
+  (testing "a variable turns it off"
+    (let ((lem-acp:*render-markdown* nil))
+      (with-session (session)
+        (say session "markdown")
+        (ok (shows-p session "# Heading"))
+        (ok (shows-p session "- one"))
+        (ok (not (shows-p session (format nil "~A one" (code-char #x2022)))))))))
+
+(deftest a-long-answer
+  ;; A generous timeout, not the default: thousands of lines over a real agent
+  ;; process is slower on a busy machine, even though it is still well under a
+  ;; second in a quiet one.
+  (with-session (session)
+    (lem-acp::send-prompt session "flood")
+    (run-events (lambda () (not (funcall (state-p session :working)))) 60)
+    (ok (shows-p session "line 0 of plain text"))
+    (ok (shows-p session "line 4999 of plain text")))
+  (with-session (session)
+    (lem-acp::send-prompt session "code-flood")
+    (run-events (lambda () (not (funcall (state-p session :working)))) 60)
+    (ok (shows-p session "x0 = 0"))
+    (ok (shows-p session "x2999 = 2999"))))
+
+(deftest tool-folding
+  (with-session (session)
+    (say session "tool")
+    (testing "one key opens or closes every tool call"
+      (lem-acp::toggle-all-tools session)
+      (ok (shows-p session "+ TWO"))
+      (ok (shows-p session "[show less]"))
+      (lem-acp::toggle-all-tools session)
+      (ok (not (shows-p session "+ TWO"))))))
+
+;;; Drawing Markdown, links and the working indicator
+
+(defparameter *awkward-inputs*
+  (list "plain text, nothing special"
+        "**bold** and *em* and `code` together"
+        (format nil "# Heading~%more text")
+        (format nil "> a quote~%more text")
+        (format nil "- one~%+ two~%* three")
+        (format nil "1. one~%2. two")
+        (format nil "```python~%def f():~%    pass~%```~%after")
+        "a \\* literal star, a \\\\ backslash, and \\q not an escape"
+        "a trailing backslash at the very end\\"
+        (format nil "line one~C~%line two~C~%" #\Return #\Return)
+        (format nil "```~C~%code~C~%```~C~%after" #\Return #\Return #\Return)
+        "a [link](http://example.com/a_(b)) in a sentence"
+        (format nil "one `lone backtick~%~%next paragraph~%# Heading~%")
+        (format nil "node_modules and under_score_word together~%more text~%")
+        "callbacks[i](event) in a sentence"
+        "42"))
+
+(deftest no-text-is-lost-reordered-or-repeated
+  ;; The same input, split small and split whole, drawn and plain, must give the
+  ;; same text, apart from where a change is the point of it.
+  (dolist (input *awkward-inputs*)
+    (let ((off (fed-text input 1000 nil)))
+      (dolist (size '(1 2 3 5 1000))
+        (testing (format nil "~S at ~D characters" input size)
+          (ok (equal (fed-text input size t) off)))))))
+
+(deftest held-text-before-something-else
+  ;; FINISH-MARKDOWN-STREAM must run before a tool call, a question, the next
+  ;; prompt, or an old conversation's note, not only before another message.
+  (with-session (session)
+    (testing "before a permission question"
+      (lem-acp::send-prompt session "table-then-ask")
+      (run-events (asked-p session))
+      (ok (shows-p session "| 1 | 2 |"))
+      (answer-with session "Allow once")
+      (run-events (state-p session :ready))))
+  (with-session (session)
+    (testing "before a tool call"
+      (say session "table-then-tool")
+      (ok (shows-p session "| 1 | 2 |"))
+      (ok (shows-p session "[done] Run it"))
+      (ok (< (shows-p session "| 1 | 2 |") (shows-p session "[done] Run it")))))
+  (with-session (session)
+    (testing "before the next prompt, after a turn abandoned with the second C-c C-c"
+      (lem-acp::send-prompt session "held-then-hang")
+      (run-events (lambda () (shows-p session "see")))
+      (lem-acp::cancel-turn session)
+      (lem-acp::cancel-turn session)
+      (say session "next question")
+      (ok (shows-p session "[the docs"))
+      (ok (not (shows-p session "question[the docs")))))
+  (call-with-session
+   (lambda (session project)
+     (declare (ignore project))
+     (testing "in an old conversation that continues"
+       (run-events (asked-p session))
+       (answer-with session (lem-acp::option-label
+                             (second (lem-acp::question-options
+                                     (first (lem-acp::session-questions session))))))
+       (run-events (state-p session :ready))
+       (ok (shows-p session "It was."))
+       (ok (shows-p session "[here"))
+       (ok (< (shows-p session "It was.") (shows-p session "[here")
+              (shows-p session "The conversation continues here.")))))
+   #'lem-acp::start-old))
+
+(deftest code-blocks-are-coloured
+  ;; ENABLE-SYNTAX-HIGHLIGHT must be true during the scan, and the point taken
+  ;; for the whole block must come after flushing prose from the same chunk.
+  (with-bare-session
+   (lambda (session)
+     (feed-chunks session (list (format nil "**bold** text~%```python~%x = 1~%```~%")))
+     (lem-acp::finish-markdown-stream session)
+     (testing "the code has some attribute, not the plain uncoloured one"
+       (ok (not (eql (attribute-at session (search "x = 1" (text session)))
+                     (lem:ensure-attribute 'lem-acp::code-span-attribute)))))
+     (testing "the bold prose before it, in the same chunk, keeps its own attribute"
+       (ok (eql (attribute-at session (search "bold" (text session)))
+               (lem:ensure-attribute 'lem-acp::strong-attribute)))))))
+
+(deftest a-markdown-code-block-ends
+  ;; Lem's Markdown mode scans the code blocks inside its own text again; on a block
+  ;; that is itself Markdown that scan never returned, and the editor stopped.
+  (testing "no colours are asked from the Markdown mode"
+    (ok (null (lem-acp::code-syntax-table "markdown")))
+    (ok (null (lem-acp::code-syntax-table "Markdown"))))
+  (with-bare-session
+   (lambda (session)
+     (testing "the block is drawn, and what follows it too"
+       (ok (handler-case
+               (sb-ext:with-timeout 20
+                 (feed-chunks session
+                              (list (format nil "before~%```markdown~%# Title~%~%```python~%x = 1~%```~%~%text~%```~%after~%")))
+                 (lem-acp::finish-markdown-stream session)
+                 t)
+             (sb-ext:timeout () nil)))
+       (ok (search "# Title" (text session)))
+       (ok (search "after" (text session)))))))
+
+(deftest stray-marks-do-not-spoil-the-rest
+  ;; A mark that never closes must not change how what follows is drawn.
+  (with-bare-session
+   (lambda (session)
+     (feed-chunks session (list (format nil "one `lone backtick~%~%# Heading~%")))
+     (lem-acp::finish-markdown-stream session)
+     (testing "a lone backtick ends its code span at the blank line"
+       (ok (eql (attribute-at session (search "Heading" (text session)))
+               (lem:ensure-attribute 'lem-acp::title-attribute))))))
+  (with-bare-session
+   (lambda (session)
+     (feed-chunks session (list (format nil "node_modules is big~%more text~%# Heading~%")))
+     (lem-acp::finish-markdown-stream session)
+     (testing "\"_\" between two letters or digits is not a mark"
+       (ok (eql (attribute-at session (search "Heading" (text session)))
+               (lem:ensure-attribute 'lem-acp::title-attribute))))))
+  (with-bare-session
+   (lambda (session)
+     (feed-chunks session (list (format nil "# **Heading**~%```python~%x = 1~%```~%")))
+     (lem-acp::finish-markdown-stream session)
+     (testing "a fence right after a heading does not carry over its bold"
+       (ok (not (eql (attribute-at session (search "x = 1" (text session)))
+                     (lem:ensure-attribute 'lem-acp::strong-attribute))))))))
+
+(deftest tables-and-lists
+  ;; Table cells with pipes, and list markers.
+  (testing "an escaped pipe and a backtick-protected one are not extra columns"
+    (ok (equal (lem-acp::split-row "x || y") '("x" "" "y")))
+    (ok (equal (lem-acp::split-row "c \\| d | e") '("c | d" "e")))
+    (ok (equal (lem-acp::split-row "a `b|c` d | e") '("a `b|c` d" "e"))))
+  (with-bare-session
+   (lambda (session)
+     (feed-chunks session (list (format nil "| A | B |~%|---|---|~%| 1 | 2 |~%Done.~%")))
+     (lem-acp::finish-markdown-stream session)
+     (testing "the separator row is shown, so a copy is still Markdown"
+       (ok (search "|---|---|" (text session))))
+     (testing "the line after the table does not run into its last row"
+       (ok (not (search "2 |Done." (text session)))))))
+  (with-bare-session
+   (lambda (session)
+     (feed-chunks session (list (format nil "+ added~%- removed~%")))
+     (lem-acp::finish-markdown-stream session)
+     (testing "+ and - keep their own meaning"
+       (ok (search "+ added" (text session)))
+       (ok (search "- removed" (text session)))))))
+
+(deftest links
+  ;; What a link can open, and what it asks first.
+  (testing "only http and https are ever opened"
+    (ok (lem-acp::web-address-p "http://x"))
+    (ok (lem-acp::web-address-p "HTTPS://x"))
+    (ok (not (lem-acp::web-address-p "file:///etc/passwd")))
+    (ok (not (lem-acp::web-address-p "javascript:alert(1)")))
+    (ok (not (lem-acp::web-address-p "./evil.desktop"))))
+  (testing "the address reaches the program whole, not through NAMESTRING"
+    (ok (equal (lem-acp::open-command "https://example.com/x") '("xdg-open" "https://example.com/x"))))
+  (with-bare-session
+   (lambda (session)
+     (feed-chunks session (list "[https://good.com](https://evil.com)"))
+     (lem-acp::finish-markdown-stream session)
+     (testing "the real target is in the buffer, not just the label"
+       (ok (search "https://evil.com" (text session))))
+     (testing "pressing it asks, and the question shows the real target"
+       (let ((button (lem/button:button-at (lem:buffer-start-point (lem-acp::session-buffer session)))))
+         (ok button)
+         (lem/button:button-action button)
+         (ok (lem-acp::session-questions session))
+         (ok (search "https://evil.com"
+                     (lem-acp::question-text (first (lem-acp::session-questions session)))))
+         (lem-acp::answer session (first (lem-acp::session-questions session)) nil)))))
+  (with-bare-session
+   (lambda (session)
+     (feed-chunks session (list "[docs](./readme.md)"))
+     (lem-acp::finish-markdown-stream session)
+     (testing "a relative path is only shown, never asked about or opened"
+       (let ((button (lem/button:button-at (lem:buffer-start-point (lem-acp::session-buffer session)))))
+         (lem/button:button-action button)
+         (ok (not (lem-acp::session-questions session))))))))
+
+(deftest a-line-with-many-marks
+  ;; The marks drawn on one line are capped, so this must not take anywhere near
+  ;; as long as it would uncapped (tens of seconds for a line this size).
+  (let ((input (with-output-to-string (out)
+                 (dotimes (i 3000) (write-string "**bo** `co` x " out)))))
+    (with-bare-session
+     (lambda (session)
+       (let ((start (get-internal-real-time)))
+         (feed-chunks session (list input))
+         (lem-acp::finish-markdown-stream session)
+         (ok (< (/ (- (get-internal-real-time) start) (float internal-time-units-per-second))
+                5.0)))))))
+
+(deftest working-indicator-timing
+  ;; No real SLEEP here: the elapsed time is faked by moving
+  ;; the indicator's own start time back, which is deterministic and does not
+  ;; leave a real background timer running across a wait.
+  (with-session (session)
+    (testing "it stops once the buffer is not shown, which is always true here"
+      (lem-acp::send-prompt session "slow")
+      (run-events (lambda () (search "working" (lem-acp::status-text session))))
+      (lem-acp::tick-indicator (lem-acp::session-buffer session))
+      (ok (not (lem:buffer-value (lem-acp::session-buffer session) 'lem-acp::indicator)))
+      (lem-acp::cancel-turn session)
+      (run-events (state-p session :ready))))
+  (with-session (session)
+    ;; A turn that ends on its own (answering a question), not by cancelling it,
+    ;; so a queued message is sent by SEND-WAITING, the ordinary path, not given
+    ;; back to the user as CANCEL-TURN would do.
+    (testing "the seconds start fresh on a second turn begun right after the first"
+      (lem-acp::send-prompt session "permission")
+      (lem-acp::status-text session) ; working, no question yet: creates the indicator
+      (let ((indicator (lem:buffer-value (lem-acp::session-buffer session) 'lem-acp::indicator)))
+        (decf (lem-acp::indicator-start indicator) (* 5 internal-time-units-per-second)))
+      (run-events (asked-p session))
+      (lem-acp::send-prompt session "slow") ; queued: turn 1 is not over yet
+      (answer-with session "Allow once") ; turn 1 ends on its own: the queue is sent, not returned
+      (run-events (lambda () (= 2 (lem-acp::session-turn session))))
+      (ok (not (search "5s" (lem-acp::status-text session))))
+      (lem-acp::tick-indicator (lem-acp::session-buffer session)) ; stop it before the session closes
+      (lem-acp::cancel-turn session)
+      (run-events (state-p session :ready)))))
+
+(deftest a-failed-call-is-not-folded
+  ;; A failed call shows its reason without being opened. "[show less]" is
+  ;; covered in TOOL-FOLDING above, once the tool is open.
+  (with-session (session)
+    (say session "broken-tool")
+    (ok (shows-p session "permission denied"))
+    (ok (shows-p session "[failed] Edit a.txt"))))
 
 (deftest permissions
   (with-session (session)
@@ -191,8 +554,9 @@
           (lem:insert-string (lem:buffer-start-point buffer) "unsaved ")
           (say session (format nil "read ~A" file))
           (ok (shows-p session "unsaved on disk"))
-          (testing "and writing changes the open buffer too"
+          (testing "and writing changes the open buffer too, as a hunk to decide"
             (say session (format nil "write ~A" file))
+            (ok (lem-acp::buffer-hunks buffer))
             (ok (equal (lem:buffer-text buffer) (format nil "new text~%")))
             (ok (equal (uiop:read-file-string file) (format nil "new text~%")))
             (ok (not (lem:buffer-modified-p buffer))))
@@ -273,13 +637,22 @@
         (run-events (lambda () (search "Large" (lem-acp::status-text session))))
         (ok t)))))
 
+(deftest working-indicator
+  (with-session (session)
+    (lem-acp::send-prompt session "slow")
+    (run-events (lambda () (search "working" (lem-acp::status-text session))))
+    (ok (search "s, " (lem-acp::status-text session)))
+    (lem-acp::cancel-turn session)
+    (run-events (state-p session :ready))
+    (ok (search " ready, " (lem-acp::status-text session)))))
+
 (deftest names-in-the-modeline
   (ok (equal (lem-acp::short-name "Provider / Model 5 (fast, new)") "Model 5"))
   (ok (equal (lem-acp::short-name nil) ""))
   (ok (= 24 (length (lem-acp::short-name (make-string 80 :initial-element #\x))))))
 
 (deftest completing-letter-by-letter
-  (let ((choices (list "koa" "claude" "gemini" "goose" "kimi" "opencode")))
+  (let ((choices (list "codex" "claude" "gemini" "goose" "kimi" "opencode")))
     (dolist (input '("" "o" "op" "ope"))
       (ok (member "opencode" (lem-acp::complete-choice input choices) :test #'equal))))
   (ok (equal '("Model" "Session Mode")
@@ -564,7 +937,7 @@
     (lem-acp::send-prompt session "slow")
     (lem-acp::send-prompt session "do not lose me")
     (funcall (lem-acp::on-failed-start session "The new conversation")
-             +auth-required+ "Authentication required" nil)
+             +internal-error+ "It broke" nil)
     (ok (funcall (state-p session :closed)))
     (ok (equal "do not lose me" (lem-acp::input-string session)))
     (ok (signals (lem-acp::send-prompt session "more")))))

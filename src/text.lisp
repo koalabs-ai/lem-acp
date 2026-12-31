@@ -9,11 +9,25 @@
    :*diff-context*
    :*protected-names*
    :*options*
+   :*doctor-timeout*
+   :*remembered-projects*
+   :*list-redraw-interval*
+   :*render-markdown*
+   :*image-tools*
+   :*evaluation-timeout*
+   :*test-timeout*
    ;; modes
    :acp-mode
    :*acp-mode-keymap*
+   :acp-list-mode
+   :*acp-list-mode-keymap*
+   :*review-edits*
+   ;; modes
+   :acp-review-mode
+   :*acp-review-mode-keymap*
    ;; commands
    :acp
+   :acp-new
    :acp-resume
    :acp-return
    :acp-newline
@@ -26,8 +40,44 @@
    :acp-previous-input
    :acp-next-input
    :acp-send-region
+   :acp-send-buffer
+   :acp-send-defun
+   :acp-send-error
+   :acp-at-sign
    :acp-show-log
-   :acp-quit))
+   :acp-quit
+   :acp-doctor
+   :acp-list
+   :acp-list-go
+   :acp-list-answer
+   :acp-list-cancel
+   :acp-list-end
+   :acp-list-new
+   :acp-list-refresh
+   :acp-next-waiting
+   :acp-toggle-tool
+   :acp-toggle-tools
+   :acp-review
+   :acp-review-next-hunk
+   :acp-review-previous-hunk
+   :acp-review-accept
+   :acp-review-accept-all
+   :acp-review-show-old
+   :acp-next-item
+   :acp-previous-item
+   :acp-next-user-message
+   :acp-previous-user-message
+   :acp-next-waiting-question
+   :acp-previous-waiting-question
+   :acp-first-item
+   :acp-last-item
+   :acp-toggle-item-fold
+   :acp-fold-thoughts
+   :acp-fold-tool-calls
+   :acp-unfold-everything
+   :acp-copy-item
+   :acp-copy-region
+   :acp-help))
 (in-package :lem-acp)
 
 (define-attribute prompt-attribute

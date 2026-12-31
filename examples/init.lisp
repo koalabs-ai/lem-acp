@@ -19,6 +19,16 @@
 (define-key *global-keymap* "C-c r" 'lem-acp:acp-send-region)
 (define-key *global-keymap* "C-c o" 'lem-acp:acp-resume)
 
+;; More commands, without keys unless you give them one:
+;; (define-key *global-keymap* "C-c n" 'lem-acp:acp-new)
+;; (define-key *global-keymap* "C-c l" 'lem-acp:acp-list)
+;; (define-key *global-keymap* "C-c w" 'lem-acp:acp-next-waiting)
+;; (define-key *global-keymap* "C-c b" 'lem-acp:acp-send-buffer)
+;; (define-key *global-keymap* "C-c f" 'lem-acp:acp-send-defun)
+;; (define-key *global-keymap* "C-c e" 'lem-acp:acp-send-error)
+;; (define-key *global-keymap* "C-c v" 'lem-acp:acp-review)
+;; (define-key *global-keymap* "C-c d" 'lem-acp:acp-doctor)
+
 ;; Enter makes a new line and C-c Return sends, if you write long messages:
 ;; (define-key lem-acp:*acp-mode-keymap* "Return" 'lem-acp:acp-newline)
 ;; (define-key lem-acp:*acp-mode-keymap* "C-c Return" 'lem-acp:acp-return)
@@ -40,9 +50,24 @@
 
 ;;; What the chat shows
 
-(setf lem-acp:*tool-lines* 12)   ; lines of a tool call before the rest is folded
+(setf lem-acp:*tool-lines* 12)   ; lines of a running or failed tool call before the rest is folded
 (setf lem-acp:*diff-context* 3)  ; unchanged lines around a change
 
-;;; Files that the agent cannot write through the editor without asking, wherever they are
+;; The answers as plain text, and no marks in the files that an agent changes:
+;; (setf lem-acp:*render-markdown* nil)
+;; (setf lem-acp:*review-edits* nil)
+
+;; How long M-x acp-doctor waits for each agent, in milliseconds:
+;; (setf lem-acp:*doctor-timeout* 15000)
+
+;;; Tools onto the running Lisp, off by default. The agent can look up symbols
+;;; without a question, and asks before it runs code. After a yes, that code runs
+;;; inside your editor and can do everything that you can. Needs sbcl on PATH.
+
+;; (setf lem-acp:*image-tools* t)
+;; (setf lem-acp:*evaluation-timeout* 30)  ; seconds, for evaluate and macroexpand
+;; (setf lem-acp:*test-timeout* 180)       ; seconds, for a system's tests
+
+;;; Names that ask before the agent writes them through the editor, or before @ and the send commands send them
 
 (push ".env" lem-acp:*protected-names*)

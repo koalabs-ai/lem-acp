@@ -13,6 +13,7 @@ FIXED = '''def total(prices):
     return result
 '''
 next_id = 100
+mcp_servers = []
 
 
 def send(**message):
@@ -68,6 +69,36 @@ def fix(cwd):
         say("Fixed, and the tests pass.")
 
 
+def looks(cwd):
+    say("Here is **bold**, *italic*, `inline code`, and a [link](https://agentclientprotocol.com).")
+    time.sleep(0.3)
+    call = {"toolCallId": "3", "title": "Check the tests", "kind": "execute",
+            "rawInput": {"command": "python3 -m unittest -q"}}
+    update("tool_call", status="pending", **call)
+    time.sleep(1.0)
+    tool("3", status="completed",
+         content=[{"type": "content", "content": {"type": "text", "text": "3 passed"}}])
+    time.sleep(0.4)
+    say("All good. Here it is as one block, coloured like Python:")
+    say("\n\n```python\ndef total(prices):\n    return sum(prices)\n```\n")
+
+
+def reading(cwd, text):
+    if "does the loop do" in text:
+        say("It should add each price to the running total.")
+    elif "is it wrong" in text:
+        say("The loop replaces the running total with the price it is on,\n"
+            "instead of adding to it.\n"
+            "Each price pushes the one before it out, so only the last price\n"
+            "in the cart ever survives.\n"
+            "A total that accumulates needs `+=`, not `=`.\n"
+            "Every cart in the shop has been costing less than it should.")
+    elif "is the fix" in text:
+        say(f"The line to change is `{cwd.rstrip('/')}/cart.py:4`.")
+    else:
+        say("You are welcome.")
+
+
 def hook(cwd):
     say("I will add a hook that runs the tests before each commit.")
     answer = ask("fs/write_text_file", path=cwd.rstrip("/") + "/.git/hooks/pre-commit",
@@ -75,7 +106,33 @@ def hook(cwd):
     say("You rejected it, so I left the hook out." if "error" in answer else "The hook is ready.")
 
 
+def image_call(server, method, params):
+    """One request to lem-acp-image's tool server, started like the real one is."""
+    process = subprocess.Popen([server["command"], *server["args"]],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}) + "\n")
+    process.stdin.flush()
+    reply = json.loads(process.stdout.readline())
+    process.stdin.close()
+    process.terminate()
+    return reply
+
+
+def look():
+    """Ask the Lisp that is running right now, through its own tool server."""
+    server = next((s for s in mcp_servers if s["name"] == "lem-acp-image"), None)
+    if not server:
+        say("The image tools are off here.")
+        return
+    say("Let me ask the running Lem.")
+    code = '(format nil "~{~A~^, ~}" (mapcar (function lem:buffer-name) (lem:buffer-list)))'
+    reply = image_call(server, "tools/call", {"name": "evaluate", "arguments": {"code": code}})
+    text = reply.get("result", {}).get("content", [{}])[0].get("text", "(no answer)")
+    say(f"It told me: {text}")
+
+
 def main():
+    global mcp_servers
     cwd = "."
     for line in sys.stdin:
         message = json.loads(line)
@@ -85,14 +142,22 @@ def main():
                 "promptCapabilities": {"embeddedContext": True}}})
         elif method == "session/new":
             cwd = message["params"]["cwd"]
+            mcp_servers = message["params"].get("mcpServers", [])
             send(id=number, result={"sessionId": "demo"})
         elif method == "session/prompt":
             time.sleep(0.5)
             text = " ".join(b.get("text", "") for b in message["params"]["prompt"])
-            if "hook" in text:
+            if "does the loop do" in text or "is it wrong" in text or "is the fix" in text \
+                    or "thanks" in text:
+                reading(cwd, text)
+            elif "hook" in text:
                 hook(cwd)
             elif "why" in text:
                 say("Because 0 changes nothing when you add to it: an empty cart then costs 0.")
+            elif "look" in text:
+                looks(cwd)
+            elif "open" in text:
+                look()
             else:
                 fix(cwd)
             send(id=number, result={"stopReason": "end_turn"})

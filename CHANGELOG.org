@@ -1,5 +1,37 @@
 * Changelog
 
+** 0.3.0
+Update from 0.2: everything in your =init.lisp= works as before. =M-x acp= now goes to the conversation that is already open for the project, and finished tool calls fold to one line.
+
+New:
+- With no agent installed, =M-x acp= shows how to install and log in to each one.
+- The agent last used in a project is offered first.
+- An agent that needs a login gets a button, or the command to run in a terminal.
+- =M-x acp-doctor= checks the version of Lem and whether each agent answers.
+- The main keys are shown in the first conversation.
+- =M-x acp-new=, or =C-u M-x acp=, starts another conversation. Buffer names have the project.
+- =M-x acp-list= shows every conversation on one screen.
+- The modeline says how many conversations wait for an answer, and =M-x acp-next-waiting= goes to the next.
+- =@= completes files, open buffers and names from your code, and sends the file with the message.
+- =M-x acp-send-buffer=, =acp-send-defun= and =acp-send-error= put code with your next message.
+- =@= and these three commands ask before sending a file from outside the project, a protected one or one under =.git/=.
+- The answers are drawn as Markdown, with coloured code blocks. =lem-acp:*render-markdown*= turns it off.
+- Links to =http= and =https= addresses open after showing the address and asking.
+- Finished tool calls fold to one line. =C-c C-t= opens one and =C-c C-e= all.
+- While the agent works, the modeline shows a moving mark and the seconds.
+- The lines that an agent changed are tinted in the file, with keys to move between them and see the old text when the editor had it. =M-x acp-review= lists the files. It only shows, and never changes a file. =lem-acp:*review-edits*= turns it off.
+- =lem-acp/client:*mcp-servers*= gives every agent your MCP servers.
+- =(setf lem-acp:*image-tools* t)= gives the agent tools onto the Lisp that runs the editor: describe and find symbols, evaluate, expand a macro and run a system's tests. They are off by default.
+- Evaluating, expanding and running tests ask first; only evaluating can be allowed for the rest of a conversation. After a yes, the code can do everything that you can.
+- A run has a time limit and a =[Stop]= button. =lem-acp:*evaluation-timeout*= and =lem-acp:*test-timeout*= set the limits.
+- Keys to jump between items (a message, an answer, a thought, a tool call, a question, a plan): =C-c C-n=/=C-c C-p=, and narrower jumps to your own messages, to a question still waiting, and to the first or last item. =C-c C-f= folds the item under the cursor to one line, or unfolds it; =C-c C-j t= folds every thought, =C-c C-j T= the tool calls of a turn, =C-c C-u= unfolds everything. =Return= on a reference such as =src/chat.lisp:120= opens it at its line, in another window. =C-c C-w= copies the item under the cursor, or a code block under it; =M-w= copies the region, with the whole text of any folded item it touches. =C-c ?= shows the keys.
+
+Fixed:
+- An agent that exits while its chat is out of sight is no longer announced as finished.
+- An agent that ended could close a file descriptor twice, because two threads waited for the same process.
+- A code block named =markdown= froze the editor. It is now shown without colours.
+- Several requests to stop one tool call could end the whole program.
+
 ** 0.2.0
 Update from 0.1: everything in your =init.lisp= works as before. In the chat, =C-a= goes to the start of the message, and a message sent while the agent works waits instead of being refused.
 

@@ -42,16 +42,80 @@ SCENES = {
         ("type", "total is wrong, fix it"), ("wait", .4), ("keys", "Enter"), ("until", "[1] Allow once"),
         ("say", "Press 1 to allow the command"), ("wait", 2.2), ("keys", "C-c", "C-a"), ("wait", .8), ("keys", "1"),
         ("say", "It runs, and the result appears in the chat"), ("until", "tests pass."), ("wait", 3)],
+    "review": START + [
+        ("say", "Ask. The fix waits in the file as a hunk"), ("wait", .5),
+        ("type", "total is wrong, fix it"), ("wait", .4), ("keys", "Enter"), ("until", "result += price"),
+        ("say", "C-x o, then C-c C-h n finds it, C-c C-h y keeps it"), ("keys", "C-x", "o"), ("wait", .8),
+        ("keys", "C-c", "C-h", "n"), ("wait", .6),
+        ("keys", "C-c", "C-h", "y"), ("say", "Only the fix is left"), ("wait", 3)],
     "ask": START + [
         ("say", "Select some code"), ("keys", "C-x", "o"), ("wait", .3), ("keys", "M-<"), ("wait", .3),
         ("keys", "C-n"), ("wait", .3), ("keys", "C-Space"), ("wait", .3), ("keys", "C-e"), ("wait", .8),
         ("say", "M-x acp-send-region: ask about it"), ("keys", "M-x"), ("wait", .3), ("type", "acp-send-region"),
         ("wait", .3), ("keys", "Enter"), ("wait", .6), ("type", "why start at 0?"), ("wait", .3), ("keys", "Enter"),
         ("say", "The agent gets the code and where it is"), ("until", "costs 0."), ("wait", 3)],
+    "mention": START + [
+        ("say", "Type @ to complete a file, a buffer or a symbol"), ("wait", .6),
+        ("type", "why does @car"), ("wait", .8), ("keys", "Enter"), ("wait", .3),
+        ("say", "The file goes with the message, not just its name"),
+        ("type", " cost 0 when empty?"), ("wait", .3), ("keys", "Enter"),
+        ("until", "costs 0."), ("wait", 3)],
+    "looks": START + [
+        ("say", "The answer is drawn live, as it streams in"), ("wait", .5),
+        ("type", "show me how this looks"), ("wait", .4), ("keys", "Enter"),
+        ("say", "Bold, italic, code: the marks are dimmed, the text is not"),
+        ("until", "**bold**"), ("wait", 1.8),
+        ("say", "A finished tool folds to one line"), ("until", "[done] Check the tests"), ("wait", 1.5),
+        ("say", "One key opens every one of them"), ("keys", "C-c", "C-e"), ("wait", .8),
+        ("until", "3 passed"), ("wait", 1.2),
+        ("say", "Code keeps its own colours as it arrives"), ("until", "def total"), ("wait", 2.5)],
     "protect": START + [
         ("say", "Files that can run code always ask first"), ("type", "add a commit hook"), ("wait", .3),
         ("keys", "Enter"), ("until", "Reject"), ("wait", 2.4), ("say", "Press 2 to reject"), ("keys", "C-c", "C-a"),
         ("wait", .8), ("keys", "2"), ("say", "Nothing was written"), ("until", "left the hook out."), ("wait", 3)],
+    "doctor": [
+        ("say", "M-x acp-doctor: is an agent ready to talk?"), ("wait", .8), ("keys", "M-x"), ("wait", .4),
+        ("type", "acp-doctor"), ("wait", .4), ("keys", "Enter"),
+        ("say", "It checks each one, and says what to do"), ("until", "Done."), ("wait", 3)],
+    "reading": START + [
+        ("say", "Four short turns"), ("wait", .3),
+        ("type", "what does the loop do"), ("wait", .3), ("keys", "Enter"), ("until", "running total."),
+        ("wait", .6),
+        ("type", "why is it wrong"), ("wait", .3), ("keys", "Enter"), ("until", "should."), ("wait", .6),
+        ("type", "where is the fix"), ("wait", .3), ("keys", "Enter"), ("until", "cart.py:4"), ("wait", .6),
+        ("type", "thanks"), ("wait", .3), ("keys", "Enter"), ("until", "welcome."), ("wait", 1),
+        ("say", "C-c C-p jumps to the previous item"), ("keys", "C-c", "C-p"), ("wait", 2),
+        ("say", "Again: now on the message before it"), ("keys", "C-c", "C-p"), ("wait", 2),
+        ("say", "A few more, back to the long answer"), ("keys", "C-c", "C-p"), ("wait", .4),
+        ("keys", "C-c", "C-p"), ("wait", .4), ("keys", "C-c", "C-p"), ("wait", 2),
+        ("say", "C-c C-f folds it to its first line and a count"), ("keys", "C-c", "C-f"), ("wait", 2.5),
+        ("say", "C-c C-f again: back exactly as it was"), ("keys", "C-c", "C-f"), ("wait", 2.2),
+        ("say", "C-c C-w copies the item under the cursor"), ("keys", "C-c", "C-w"), ("wait", 2.2),
+        ("say", "C-c C-n: forward to the file reference"),
+        ("keys", "C-c", "C-n"), ("wait", .4), ("keys", "C-c", "C-n"), ("wait", 1.2),
+        ("keys", "C-e"), ("keys", "Left"), ("keys", "Left"), ("keys", "Left"), ("wait", .4),
+        ("say", "Return opens it, at its line"), ("keys", "Enter"), ("wait", 2.2),
+        ("say", "Back to the chat"), ("keys", "C-x", "o"), ("wait", 1.8)],
+    "agents": START + [
+        ("say", "Ask something slow"), ("wait", .4), ("type", "fix it"), ("wait", .3), ("keys", "Enter"),
+        ("until", "[1] Allow once"), ("wait", .8),
+        ("say", "Start another conversation: M-x acp-new"), ("wait", .6), ("keys", "M-x"), ("wait", .3),
+        ("type", "acp-new"), ("wait", 1.5), ("keys", "Enter"), ("until", "ready"), ("wait", .8),
+        ("say", "M-x acp-list: every conversation on one screen"), ("wait", .5), ("keys", "M-x"), ("wait", .3),
+        ("type", "acp-list"), ("wait", 1.5), ("keys", "Enter"), ("until", "needs an answer"), ("wait", 3)],
+    "image": START + [
+        ("say", "The agent asks the running Lisp; you say yes first"), ("wait", .5),
+        ("type", "what is open?"), ("wait", .4), ("keys", "Enter"), ("until", "Evaluate this"),
+        ("say", "Press 1 to run it once"), ("wait", 2.2), ("keys", "C-c", "C-a"), ("wait", .8), ("keys", "1"),
+        ("say", "It asked the live Lem, not a copy of it"), ("until", "cart.py"), ("wait", 3)],
+}
+
+# What the last frame of a scene must NOT still show: a key that fell through
+# as plain typing instead of running a command looks the same as a correct
+# recording unless something checks for it, for example when the "lem" that runs
+# has an older lem-acp built into it.
+FINAL_MUST_NOT_SHOW = {
+    "review": ["ACP-Review", "hunk waiting"],
 }
 
 
@@ -145,6 +209,7 @@ def record(scene, theme, lem, out):
     (work / "init.lisp").write_text(f'''(asdf:load-asd #p"{ROOT}/lem-acp.asd")
 (asdf:load-system :lem-acp)
 (setf lem-acp:*agents* '(("demo" "python3" "{ROOT}/demo/agent.py")))
+(setf lem-acp:*image-tools* t)
 (load-theme "{THEMES[theme]['lem']}")
 ''')
     (work / "tmux.conf").write_text("set -g status off\nset -g default-terminal xterm-256color\n")
@@ -197,6 +262,12 @@ def record(scene, theme, lem, out):
                     for char in rest[0]:
                         run("send-keys", "-l", char)
                         time.sleep(.045)
+            final = run("capture-pane", "-p")
+            for forbidden in FINAL_MUST_NOT_SHOW.get(scene, []):
+                if forbidden in final:
+                    raise SystemExit(
+                        f"{scene}: {forbidden!r} is still on screen at the end — "
+                        f"a key fell through instead of running a command:\n{final}")
         finally:
             state["done"] = True
             watcher.join()

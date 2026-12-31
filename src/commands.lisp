@@ -32,6 +32,8 @@ Only the ones that are installed are shown.")
 (define-key *acp-mode-keymap* "C-c C-s" 'acp-set-option)
 (define-key *acp-mode-keymap* "C-c /" 'acp-insert-command)
 (define-key *acp-mode-keymap* "C-c C-l" 'acp-show-log)
+(define-key *acp-mode-keymap* "C-c C-t" 'acp-toggle-tool)
+(define-key *acp-mode-keymap* "C-c C-e" 'acp-toggle-tools)
 (define-key *acp-mode-keymap* "C-c C-q" 'acp-quit)
 
 (defun modeline-status (window)
@@ -50,7 +52,8 @@ Only the ones that are installed are shown.")
   "Some agents go on when their input closes, so do not leave before they end."
   (let ((sessions (open-sessions)))
     (dolist (session sessions)
-      (setf (session-state session) :closed))
+      (setf (session-state session) :closed)
+      (image-session-closed session))
     (stop-agents-now (running-agents))))
 
 (add-hook *exit-editor-hook* 'close-all-sessions)
@@ -104,33 +107,43 @@ Lem has FIND-ROOT, but without a project it gives a folder just below the home."
 
 (defun start-conversation (start)
   (let* ((directory (project-directory))
-         (agents (or (installed-agents)
-                     (editor-error "No agent is installed. See lem-acp:*agents*")))
-         (name (if (rest agents)
-                   (choose "Agent: " (mapcar #'first agents))
-                   (first (first agents))))
-         (session (open-session name (rest (assoc name agents :test #'string=)) directory start)))
-    (switch-to-window (pop-to-buffer (session-buffer session)))
-    (acp-mode)
-    (buffer-end (current-point))))
+         (agents (installed-agents)))
+    (if (null agents)
+        (show-install-help)
+        (let* ((name (choose-agent directory agents))
+               (session (open-session name (rest (assoc name agents :test #'string=)) directory start)))
+          (remember-agent directory name)
+          (switch-to-window (pop-to-buffer (session-buffer session)))
+          (acp-mode)
+          (buffer-end (current-point))
+          (maybe-show-key-hint session)))))
 
-(define-command acp () ()
-  "Start a conversation with a coding agent about the current project."
-  (start-conversation #'start-new))
+(define-command acp (new) (:universal-nil)
+  "Start a conversation with a coding agent about the current project.
+Switches to one that is already open for this project, unless NEW: with a
+prefix argument, or with M-x acp-new, it always starts one."
+  (let ((existing (and (not new)
+                       (find (project-directory) (open-sessions)
+                             :key #'session-directory :test #'equal))))
+    (if existing
+        (switch-to-window (pop-to-buffer (session-buffer existing)))
+        (start-conversation #'start-new))))
 
 (define-command acp-resume () ()
   "Continue an old conversation about the current project."
   (start-conversation #'start-old))
 
 (define-command acp-return () ()
-  "Send the message, or press the button under the cursor."
+  "Send the message, press the button under the cursor, or open a file
+reference under it."
   (let ((session (current-session)))
     (if (point< (current-point) (session-input-point session))
         (let ((button (lem/button:button-at (current-point))))
-          (if button
-              (lem/button:button-action button)
-              ;; Reading, not writing: sending a half-written message would be a surprise.
-              (buffer-end (current-point))))
+          (cond (button (lem/button:button-action button))
+                ((open-reference-at session (current-point)))
+                (t
+                 ;; Reading, not writing: sending a half-written message would be a surprise.
+                 (buffer-end (current-point)))))
         (let ((text (string-trim '(#\Space #\Newline #\Tab) (input-string session))))
           (cond ((and (session-questions session) (string/= "" text))
                  (editor-error "Answer the question first, with C-c C-a"))
@@ -310,6 +323,15 @@ Lem has FIND-ROOT, but without a project it gives a folder just below the home."
     (insert-string (buffer-end-point buffer)
                    (format nil "~{~A~%~}" (agent-log (session-agent session))))
     (pop-to-buffer buffer)))
+
+(define-command acp-toggle-tool () ()
+  "Open or close the tool call under the cursor."
+  (current-session) ; signals if this is not a conversation
+  (toggle-tool-at-point (current-point)))
+
+(define-command acp-toggle-tools () ()
+  "Open or close every tool call in the conversation."
+  (toggle-all-tools (current-session)))
 
 (define-command acp-quit () ()
   "End the conversation. Its text stays in the buffer."

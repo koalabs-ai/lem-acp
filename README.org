@@ -4,7 +4,7 @@ Chat with coding agents inside [[https://github.com/lem-project/lem][Lem]], the 
 It speaks the [[https://agentclientprotocol.com][Agent Client Protocol]] (ACP), so one package works with any agent that does too: Claude, OpenCode, Gemini, Codex, Goose, Kimi and [[https://agentclientprotocol.com/get-started/agents][others]].
 
 #+begin_quote
-Version 0.2, new and lightly used. Please report what breaks.
+Version 0.3, new and lightly used. Please report what breaks.
 #+end_quote
 
 [[file:demo/out/edit-dark.gif]]
@@ -13,7 +13,13 @@ Version 0.2, new and lightly used. Please report what breaks.
 - Streams the answer into a buffer while you keep typing the next message.
 - Continues old conversations.
 - Changes the model, the effort and the mode, when the agent offers them.
-- Shows each tool call, with a diff of every edit.
+- Shows each tool call, with a diff of every edit. A finished one folds to its line.
+- Draws the answer as Markdown, and shows how long the agent has been working.
+- Keeps several conversations open, and lists them on one screen.
+- Completes file names, open buffers and names from your code with =@= in the message.
+- Tints the lines that an agent changed, in the file itself.
+- Says what to install and how to log in, and checks your agents with =M-x acp-doctor=.
+- Gives the agent tools to work with the Lisp that runs the editor, if you turn them on.
 - Shows the whole command or change when the agent asks for permission.
 - Gives the text of your open buffers, saved or not, to the agents that read through the editor, and updates the buffers when they write.
 - Asks before the agent uses the editor to read or write outside the project, or to write files that can run commands: =.git/=, shell startup files, CI and agent settings. In your home folder, or above it, it asks for every file.
@@ -25,10 +31,102 @@ Select it, then =M-x acp-send-region=. It goes to the conversation of the same p
 
 [[file:demo/out/ask-dark.gif]]
 
+Three more commands put code with your next message and take you to the chat, so that you can write the question there:
+
+- =M-x acp-send-buffer=, the whole buffer.
+- =M-x acp-send-defun=, the function at the cursor, in modes that know where one begins and ends.
+- =M-x acp-send-error=, the compiler or LSP note at the cursor, with the lines around it. It needs lem-lisp-mode or lem-lsp-mode.
+
+Nothing leaves until you send the message. =C-c C-c=, while the agent is not working, drops what was waiting. These three ask first when the buffer's file is outside the project, has a protected name or is under =.git/=. =acp-send-region= does not ask: it sends what you selected.
+
+*** Name a file in the message
+Type =@= in the message. It offers the open buffers, the files of the project (in a Git project, without the ignored ones) and names found in the code buffer that you used last. A name from the code is inserted as plain text. A file or a buffer is inserted as =@name=, or =@"a name with spaces"=, and you can also type it by hand.
+
+[[file:demo/out/mention-dark.gif]]
+
+An agent that accepts embedded text gets the text of the file, from the open buffer if there is one, saved or not. Other agents, and every agent for a binary file or one of more than 200,000 characters, get a link to the file. Then the agent reads it in its own way, and may not see what you have not saved.
+
+A file outside the project, with a protected name or under =.git/= asks before it goes. If you say no, the message goes without it.
+
 *** Say no
 Git hooks and agent settings can run commands or change permissions, so writing them through the editor always asks first.
 
 [[file:demo/out/protect-dark.gif]]
+
+*** See a change where it is
+After an edit, the file has the new lines tinted. Where lines were only removed, the line at that place is marked. If the file was not open, Lem opens it, with its mode and hooks. =M-x acp-review= lists the files with changes waiting, and the modeline of the chat counts the changes.
+
+[[file:demo/out/review-dark.gif]]
+
+| Key, in a file with marks |                                               |
+|---------------------------+-----------------------------------------------|
+| =C-c C-h n=, =C-c C-h p=  | Next and previous change                      |
+| =C-c C-h o=               | Show the old text of the change, in a window  |
+| =C-c C-h y=               | Clear the mark of this change                 |
+| =C-c C-h Y=               | Clear every mark in the file                  |
+
+The review only shows. It never writes, saves or reverts a file, and never changes the text of a buffer. There is no key to reject a change. To take one back, use the undo of the buffer and save. That works when the agent wrote through the editor into a file that was already open; for a file that was not open there is nothing to undo.
+
+What you see depends on how the agent writes:
+
+- Through the editor, as Goose does: changes are marked in files that were open and in files that were not. The old text is the one that the editor had or read before the write.
+- Straight to the disk, as Claude and OpenCode do: changes are marked for the edits that the agent reports with a diff, in files that were not already open. The old text is "not known", because the editor did not see it. A file that was open, also one that the review opened for an earlier change, is left as it is, and a message says so. Files outside the project and protected ones are not marked.
+- If an open file already has the new text when the agent reports the edit, for example because Lem loaded it again, it is marked too, and its old text is "not known".
+
+The marks of a change go away when its text changes, by your typing, undo or anything else. After several edits to one file, the old text of a change may be put together wrongly. Lem itself loads a file that changed on disk again at your next key in it, also over text that you have not saved, so save before you ask an agent that writes to the disk.
+
+*** Let the agent work with the running Lisp
+These tools are off by default, because they can run code. To turn them on, put this in =init.lisp=:
+
+#+begin_src lisp
+(setf lem-acp:*image-tools* t)
+#+end_src
+
+The conversations that you start or resume after that offer the agent a tool server, =lem-acp-image=.
+
+| Tool              | What it does                                                                        | Asks       |
+|-------------------+-------------------------------------------------------------------------------------+------------|
+| =describe_symbol= | Gives the documentation of a symbol, its arguments and the files that define it     | no         |
+| =find_symbols=    | Finds symbols by a part of their name, in every package                             | no         |
+| =evaluate=        | Runs Lisp forms                                                                     | yes        |
+| =macroexpand=     | Expands one macro call, once. Expanding can run code                                | every time |
+| =run_tests=       | Runs the tests of an ASDF system. It compiles and loads its files first             | every time |
+
+The first two only look things up. What they find, file paths included, goes to the agent without a question.
+
+[[file:demo/out/image-dark.gif]]
+
+The code runs in the Lem that you are using, also when =lem-lisp-mode= is connected to another Lisp. =evaluate= and =macroexpand= read it in a package of the conversation's own, which uses =cl=, =lem= and =lem-user=. A name that you defined in =init.lisp= needs =lem-user::= in front.
+
+*The question.* It shows the code, or the name of the system. Long runs of empty lines and spaces are shown as a count, and invisible characters as their codes.
+
+- =Run once= runs what is shown.
+- =No= runs nothing, and the agent is told.
+- =Always run any code in this conversation= is offered only for =evaluate=. After it, =evaluate= runs without a question, whatever the code is. Macro expansions and tests still ask. It ends when the conversation ends, when you kill its buffer or leave Lem, and when you stop waiting for an agent that did not stop (the second =C-c C-c=). A resumed conversation asks again.
+
+*After a yes, the code runs inside your editor and can do everything that you can.* It can read and change your files and buffers, change the editor, hang it or end it, and you lose what you had not saved. A time limit, a =[Stop]= button in the chat and =C-c C-c= stop an ordinary run. They cannot always win. Code that refuses to stop may go on running, and can delay leaving Lem.
+
+Setting =lem-acp:*image-tools*= to =nil= makes every tool refuse, also in open conversations, and the next call forgets an "always". It does not stop code that is already running.
+
+*Limits.*
+- =evaluate= and =macroexpand= take up to 20,000 characters of code, with up to 200 nested parentheses. =#.= and =#S= are not read.
+- A run is stopped after 10 seconds, and tests after 60. The time that a question waits does not count.
+- The agent gets at most 20,000 characters of an answer. When a run prints more than that, the agent gets the end, where the returned value or the result of the tests is, and a line that says how much was cut.
+- A conversation can have 9 questions and runs at a time.
+- A test run is marked as failed when it signals an error, when the output of =rove= counts failed tests, or says that no test ran. With another test library, a failure may not be marked, and the agent has to read it in the output.
+- An agent that sends many very large messages to the tool server can use up the memory and end Lem, without a question.
+- These tools were tried with a scripted agent, not yet with a real one. We do not know if every agent waits long enough for you to answer a question.
+
+*How the agent reaches them.* It starts a small program, =bin/image-bridge.lisp=, with =sbcl --script=, so it needs =sbcl= on its =PATH=. The program connects to a socket in =$XDG_RUNTIME_DIR/lem-acp/=, with a token that it reads from a file there; only your user can open them, and the file is removed when the conversation ends. Without =XDG_RUNTIME_DIR=, the chat says that the tools could not start, and the conversation goes on without them.
+
+*** Read the answer
+Headings, bold, italic (underlined), code, lists, quotes, links and tables are drawn while the answer arrives. Code blocks are coloured when Lem has the mode of their language loaded. The marks stay in the text, dimmed, so what you copy is what the agent wrote; tables are the exception, because their cells are padded into columns, and a table appears when it is complete. =lem-acp:*render-markdown*= turns the drawing off.
+
+[[file:demo/out/looks-dark.gif]]
+
+=Return= on a link to an =http= or =https= address shows the address and asks before opening it. Any other target is only shown, never opened.
+
+A tool call that finished folds to its one line; a failed one does not. =C-c C-t= opens or closes the one under the cursor, and =C-c C-e= all of them. While the agent works, the modeline of the chat shows a moving mark and the seconds.
 
 The agent in these recordings is a script, so that anyone can make them again (=python3 demo/record.py=). Everything else is real.
 
@@ -58,7 +156,7 @@ and add this to =init.lisp=:
 =init.lisp= is in =~/.config/lem/=, or in =~/.lem/= if you have that folder.
 
 ** Use
-=M-x acp= starts a conversation about the current project. =M-x acp-resume= continues an old one: the agent keeps them, so you also see those that you had in its terminal program.
+=M-x acp= starts a conversation about the current project, or goes to the one that is already open for it. =M-x acp-resume= continues an old one: the agent keeps them, so you also see those that you had in its terminal program.
 
 You can send a message while the agent works. It waits its turn, and comes back to you if you stop the agent. While there is a question, answer it first.
 
@@ -71,11 +169,68 @@ You can send a message while the agent works. It waits its turn, and comes back 
 | =C-c C-o=         | Change the agent's mode                                          |
 | =C-c C-s=         | Change a setting: model, effort and others                       |
 | =C-c /=           | Insert one of the agent's commands                               |
+| =@=               | Complete a file, an open buffer or a name from your code         |
+| =C-c C-t=         | Open or close the tool call under the cursor                     |
+| =C-c C-e=         | Open or close every tool call                                    |
 | =M-p=, =M-n=      | Previous and next message                                        |
 | =C-c C-l=         | Show the agent's log                                             |
 | =C-c C-q=         | End the conversation                                             |
 
 =M-x acp-send-region= asks about the selected text, from any buffer.
+
+*** Move through the conversation
+An item is a message of the user, an answer, a thought, a tool call, a permission question or a plan.
+
+[[file:demo/out/reading-dark.gif]]
+
+| Key                 |                                                                           |
+|---------------------+---------------------------------------------------------------------------|
+| =C-c C-n=, =C-c C-p= | Next and previous item                                                  |
+| =C-c C-j u=, =U=     | Next and previous message of yours                                      |
+| =C-c C-j q=, =Q=     | Next and previous question that still waits                            |
+| =C-c C-j f=, =l=     | First and last item                                                     |
+| =C-c C-f=            | Fold the item under the cursor to one line, or unfold it                |
+| =C-c C-j t=          | Fold every thought                                                      |
+| =C-c C-j T=          | Fold the tool calls of this turn, each run into its own line            |
+| =C-c C-u=            | Unfold everything                                                       |
+| =C-c C-w=            | Copy the item under the cursor, or a code block under it, without its fences |
+| =M-w=                | Copy the region, with the whole text of any folded item it touches      |
+| =C-c ?=              | Show the keys of this conversation                                      |
+
+A tool call folds the way a finished one already does; a permission question, waiting or answered, and a plan never fold.
+
+=Return= on a reference such as =src/chat.lisp:120=, =tests/x.lisp:10:5= (also a range, =tests/x.lisp:10-20=, by its first line) or =file:///a/b#L10= opens that file at its line, in another window, when the file is inside the project, is a regular file of a sane size, and is not protected. A trailing full stop, comma, colon or closing bracket, from the end of a sentence, is not part of the reference. A =file://= address without a =/= right after it is left as plain text: its host would have to be a folder of the project, which is not what it means. A path with a space in it is not recognised, by either form.
+
+*** The first time
+With no agent installed, =M-x acp= shows a buffer with the agents in =lem-acp:*agents*=, and for those that lem-acp knows, how to install each and how to log in.
+
+With several agents installed, it offers first the one that you used last in the project, and =Return= takes it. Lem's =config.lisp= keeps that choice, with the path of the project, for the last 200 projects.
+
+The first conversation shows three lines about =Return=, =M-Return=, =C-j=, =C-c C-c= and =C-c C-a=. They are not shown again.
+
+When an agent answers that it needs a login, the chat says how: a button when the agent can do it through the protocol, the command to run in a terminal (lem-acp does not run it), or the names of the variables to set. When the agent offers none of these, it shows what lem-acp knows about that agent.
+
+=M-x acp-doctor= shows the version of Lem and, for each agent in the list, whether it is installed, where, and whether it answers the first message of the protocol (=initialize=). That answer does not prove that you are logged in.
+
+[[file:demo/out/doctor-dark.gif]]
+
+*** Several conversations
+=M-x acp-new=, or =C-u M-x acp=, starts another one. The name of each buffer has the agent and the project.
+
+=M-x acp-list= shows them all: number, agent, project, state, time since it started, and its last line or the question that waits. It updates itself while it is shown. An ended conversation stays in the list until you kill its buffer.
+
+| Key, in the list |                                                       |
+|------------------+-------------------------------------------------------|
+| =Return=         | Go to the conversation on this line                   |
+| =a=              | Go to its oldest question and answer it               |
+| =c=              | Stop the agent. The conversation stays open           |
+| =k=              | End it. Asks first if it is working or has a question |
+| =n=              | Start one in the project you opened the list from     |
+| =g=              | Refresh                                               |
+
+[[file:demo/out/agents-dark.gif]]
+
+While a conversation waits for an answer, the modeline of every window says how many do. =M-x acp-next-waiting= goes to the next one.
 
 ** Configure
 Nothing here is required. Everything goes in =init.lisp=, after the installation. A complete file to copy from: [[file:examples/init.lisp][examples/init.lisp]].
@@ -86,6 +241,8 @@ Keys to start from anywhere (lem-acp takes none by itself):
 (define-key *global-keymap* "C-c a" 'lem-acp:acp)
 (define-key *global-keymap* "C-c r" 'lem-acp:acp-send-region)
 #+end_src
+
+The other commands work with =M-x=, and take a key in the same way: =acp-new=, =acp-list=, =acp-next-waiting=, =acp-resume=, =acp-send-buffer=, =acp-send-defun=, =acp-send-error=, =acp-review= and =acp-doctor=.
 
 Tools for every agent, as MCP servers (name, program with its full path, arguments):
 
@@ -114,38 +271,50 @@ Always start OpenCode in plan mode. The names are those that the agent uses:
 (setf lem-acp:*options* '(("opencode" ("mode" . "plan"))))
 #+end_src
 
-| Variable                    | Default                        |                                                                                      |
-|-----------------------------+--------------------------------+--------------------------------------------------------------------------------------|
-| =lem-acp:*agents*=          | the six below                  | Agents to offer: =(name program argument...)=. With a single one, it starts directly |
-| =lem-acp:*options*=         | none                           | Settings for new conversations, for each agent                                       |
-| =lem-acp:*tool-lines*=      | 6                              | Lines of a tool call before the rest is folded                                       |
-| =lem-acp:*diff-context*=    | 2                              | Unchanged lines around a change                                                      |
-| =lem-acp:*protected-names*= | =.git=, =.claude=, =.envrc=... | Files and folders that always ask before being written                               |
+| Variable                         | Default                        |                                                                                                |
+|----------------------------------+--------------------------------+------------------------------------------------------------------------------------------------|
+| =lem-acp:*agents*=               | the six below                  | Agents to offer: =(name program argument...)=. With a single one, it starts directly           |
+| =lem-acp:*options*=              | none                           | Settings for new conversations, for each agent                                                 |
+| =lem-acp:*tool-lines*=           | 6                              | Lines of a running or failed tool call before the rest is folded                               |
+| =lem-acp:*diff-context*=         | 2                              | Unchanged lines around a change                                                                |
+| =lem-acp:*render-markdown*=      | =t=                            | Draw the answers as Markdown. =nil= shows plain text                                           |
+| =lem-acp:*review-edits*=         | =t=                            | Mark the changed lines in the file. =nil= turns it off                                         |
+| =lem-acp:*protected-names*=      | =.git=, =.claude=, =.envrc=... | Names that ask before being written through the editor, or sent with =@= and the send commands |
+| =lem-acp:*image-tools*=          | =nil=                          | Offer the agent the tools onto the running Lisp. =t= turns them on                             |
+| =lem-acp:*evaluation-timeout*=   | 10                             | Seconds before an evaluation or a macro expansion is stopped                                   |
+| =lem-acp:*test-timeout*=         | 60                             | Seconds before a test run is stopped                                                           |
+| =lem-acp:*doctor-timeout*=       | 5000                           | Milliseconds that =M-x acp-doctor= waits for each agent                                        |
+| =lem-acp:*remembered-projects*=  | 200                            | Projects for which the last agent is remembered                                                |
+| =lem-acp:*list-redraw-interval*= | 500                            | Milliseconds between updates of =M-x acp-list=                                                 |
 
 ** Agents
 =M-x acp= offers the agents that are installed.
 
-| Agent                     | Tried with 0.2                                                        |
-|---------------------------+-----------------------------------------------------------------------|
-| OpenCode (=opencode acp=) | yes                                                                   |
-| Claude ([[https://github.com/agentclientprotocol/claude-agent-acp][claude-agent-acp]]) | yes                                                                   |
-| Goose (=goose acp=)       | yes                                                                   |
-| Kimi (=kimi acp=)         | starts and shows its settings; no answers, for lack of a subscription |
-| Gemini (=gemini --acp=)   | refuses personal accounts since Google moved them to Antigravity      |
-| Codex                     | not yet; tell us how it goes                                          |
+With 0.3 and Lem 2.3.0, "answers =initialize=" means that =M-x acp-doctor= got an answer to the first message of the protocol, which is less than a conversation.
+
+| Agent                     | Tried with 0.3                        | Tried with 0.2                                                        |
+|---------------------------+---------------------------------------+-----------------------------------------------------------------------|
+| OpenCode (=opencode acp=) | answers =initialize=                  | yes                                                                   |
+| Claude ([[https://github.com/agentclientprotocol/claude-agent-acp][claude-agent-acp]]) | a whole conversation, with edits      | yes                                                                   |
+| Goose (=goose acp=)       | answers =initialize=                  | yes                                                                   |
+| Kimi (=kimi acp=)         | answers =initialize=                  | starts and shows its settings; no answers, for lack of a subscription |
+| Gemini (=gemini --acp=)   | answers =initialize=                  | refuses personal accounts since Google moved them to Antigravity      |
+| Codex                     | not tried; it was not installed       | not yet; tell us how it goes                                          |
 
 *** Accounts and keys
 lem-acp has no accounts and does not ask for, read or store any key. It starts the agent's own program, in the project's folder and with the environment of Lem, and that program uses its own login and configuration.
 
-- Log in once from a terminal, the way each agent explains (for example =opencode auth login=). If an agent says that it needs a login, do that and start a new conversation.
+- Log in once from a terminal, the way each agent explains (for example =opencode auth login=). If an agent says that it needs a login, the chat says how (see "The first time", above). After a login in a terminal, start a new conversation.
 - MCP servers and permissions also come from the agent's configuration, and so does the model until you change it.
 - An agent that takes its key from an environment variable only sees it if Lem does. Opened from a desktop menu, Lem may not have the variables of your shell.
 
 ** Not there yet
-Images, completing file names with @, forms from the agent, MCP servers added from the chat, terminals inside the chat, and agents on another machine.
+Images, forms from the agent, MCP servers added from the chat, terminals inside the chat, agents on another machine, rejecting a single change, and undoing a whole turn.
+
+A code block named =markdown= is shown without colours.
 
 ** Development
-See [[file:CONTRIBUTING.org][CONTRIBUTING.org]]. =src/client.lisp= is the protocol and does not need Lem; =chat.lisp= is the buffer, =files.lisp= the access to files and =commands.lisp= the keys. The tests use a scripted agent: no account, no network.
+See [[file:CONTRIBUTING.org][CONTRIBUTING.org]]. =src/client.lisp= is the protocol and does not need Lem; =chat.lisp= is the buffer, =files.lisp= the access to files and =commands.lisp= the keys. =render.lisp= draws the answers, =review.lisp= marks the changes, =context.lisp= has =@= and the send commands, =image.lisp= the tools onto the running Lisp, =sessions.lisp= the list of conversations and =start.lisp= the first steps and the doctor. The tests use a scripted agent: no account, no network.
 
 ** License
 MIT

@@ -7,7 +7,8 @@
 (in-package :lem-acp)
 
 (defvar *tool-lines* 6
-  "Lines of a tool call shown before the rest is folded.")
+  "Lines of a tool call shown while it runs, before the rest is folded.
+Once it is finished, it folds to its one line: C-c C-t opens it again.")
 
 (defvar *options* '()
   "Settings for new conversations: ((agent (option . value)...)...).
@@ -15,6 +16,9 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
 
 (defparameter *redraw-interval* 0.1
   "Seconds between redraws while a lot of text is arriving.")
+
+(defvar *session-serial* 0
+  "The SERIAL of the last session that was created.")
 
 (defclass session ()
   ((name :initarg :name :reader session-name
@@ -54,12 +58,21 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
    (loading-p :initform nil :accessor session-loading-p
               :documentation "True while the agent repeats an old conversation.")
    (capabilities :initform nil :accessor session-capabilities)
+   (auth-methods :initform nil :accessor session-auth-methods
+                 :documentation "What INITIALIZE offered to log in with.")
+   (command :initarg :command :initform nil :reader session-command
+            :documentation "The agent's program and arguments, to say how to log in from a terminal.")
    (start :initarg :start :reader session-start
           :documentation "Called with the session when the agent is ready to open one.")
    (commands :initform '() :accessor session-commands)
    (roots :initform '() :accessor session-roots
           :documentation "Where the agent may go without asking: (action . directory).")
-   (history :initform (lem/common/history:make-history) :reader session-history)))
+   (history :initform (lem/common/history:make-history) :reader session-history)
+   (opened :initform (get-universal-time) :reader session-opened
+           :documentation "When the conversation started, for M-x acp-list.")
+   (serial :initform (incf *session-serial*) :reader session-serial
+           :documentation "The order conversations were opened, for M-x acp-list.
+BUFFER-LIST is not that order: visiting a buffer moves it to the front.")))
 
 (defun buffer-session (&optional (buffer (current-buffer)))
   (buffer-value buffer 'session))
@@ -139,6 +152,7 @@ Undo must not touch that part, and must still find the text of the user after it
 
 (defun add-area (session draw)
   "Add an area in its own lines. DRAW is a function that writes at a point."
+  (finish-markdown-stream session)
   (let ((point (session-output-point session)))
     (if (eq :area (session-stream session))
         (fresh-line-at point)
@@ -163,13 +177,25 @@ Undo must not touch that part, and must still find the text of the user after it
 (defun add-stream (session key text &optional attribute)
   "Add TEXT to the message KEY, or start that message."
   (let ((point (session-output-point session)))
-    (unless (equal key (session-stream session))
-      (blank-line-at point)
-      (setf (session-stream session) key))
-    (put point text attribute)))
+    (cond
+      ((not (equal key (session-stream session)))
+       (finish-markdown-stream session)
+       (blank-line-at point)
+       (setf (session-stream session) key)
+       (open-stream-item session point key))
+      ;; KEY is unchanged, but late text for it arrived after its own item
+      ;; already closed (the turn ended, then more came): a blank line and an
+      ;; item of its own, the same as if the stream had just started.
+      ((not (buffer-value (session-buffer session) 'open-item))
+       (blank-line-at point)
+       (open-stream-item session point key)))
+    (if (and *render-markdown* (null attribute) (eq :message (first key)))
+        (render-message-chunk session text)
+        (put point text attribute))))
 
 (defun add-note (session text &optional (attribute 'dim-attribute))
   "Add a message from the editor itself."
+  (finish-markdown-stream session)
   (let ((point (session-output-point session)))
     (blank-line-at point)
     (put point text attribute)
@@ -219,7 +245,8 @@ Undo must not touch that part, and must still find the text of the user after it
 (defstruct tool
   (fields (make-hash-table :test 'equal))
   area
-  (open-p nil))
+  (open-p nil)
+  (hidden nil))
 
 (defun tool-ref (tool &rest keys)
   (apply #'ref (tool-fields tool) keys))
@@ -347,28 +374,49 @@ With EVERYTHINGP, also what the agent sent and is not in the rest."
   (as-agent ((point-buffer point))
     (lem/button:insert-button point text callback :attribute attribute)))
 
+(defun tool-status-text (tool)
+  "The word drawn for TOOL's status: not always the protocol's own word."
+  (let ((status (or (tool-ref tool "status") "pending")))
+    (cond ((equal status "in_progress") "running")
+          ((equal status "completed") "done")
+          (t status))))
+
 (defun draw-tool (tool point)
+  ;; A tool call folded into a group (reading.lisp) draws nothing: its own
+  ;; area is left exactly as the deletion around it left it, and the group's
+  ;; own line is what is on screen until it is unfolded again.
+  (when (tool-hidden tool) (return-from draw-tool))
   (let* ((status (or (tool-ref tool "status") "pending"))
          ;; A pending tool that needs permission is described in the question.
          (lines (unless (equal status "pending") (tool-lines tool)))
-         (hidden (- (length lines) *tool-lines*)))
-    (put point (format nil "[~A] " (cond ((equal status "in_progress") "running")
-                                         ((equal status "completed") "done")
-                                         (t status)))
+         ;; Once it is finished, it folds to its one line, so an old chat stays short.
+         ;; A failed call does not: the reason for the failure is what the user needs.
+         (foldp (and (finished-p tool) (not (equal status "failed")) (not (tool-open-p tool))))
+         ;; How many lines folding would hide, open or not: that decides the button.
+         (hideable (if (and (finished-p tool) (not (equal status "failed")))
+                       (length lines)
+                       (max 0 (- (length lines) *tool-lines*))))
+         (shown (cond ((tool-open-p tool) lines)
+                      (foldp '())
+                      ((<= (length lines) *tool-lines*) lines)
+                      (t (subseq lines 0 *tool-lines*))))
+         (hidden (- (length lines) (length shown)))
+         (start (copy-point point :right-inserting)))
+    (put point (format nil "[~A] " (tool-status-text tool))
          (if (equal status "failed") 'error-attribute 'dim-attribute))
     (put point (one-line (or (tool-ref tool "title") (tool-ref tool "kind") "tool"))
          'title-attribute)
-    (put-lines point (if (or (tool-open-p tool) (<= hidden 1))
-                         lines
-                         (subseq lines 0 *tool-lines*)))
-    (when (< 1 hidden)
+    (put-lines point shown)
+    (when (or (plusp hidden) (and (tool-open-p tool) (plusp hideable)))
       (put point (format nil "~%    "))
       (put-button point
-                  (if (tool-open-p tool) "[show less]" (format nil "[~D more lines]" hidden))
+                  (if (tool-open-p tool) "[show less]" (format nil "[~D more line~:P]" hidden))
                   'dim-attribute
                   (lambda ()
                     (setf (tool-open-p tool) (not (tool-open-p tool)))
-                    (redraw-area (tool-area tool)))))))
+                    (redraw-area (tool-area tool)))))
+    (put-text-property start point 'acp-tool tool)
+    (delete-point start)))
 
 (defun finished-p (tool)
   (not (member (or (tool-ref tool "status") "pending") '("pending" "in_progress")
@@ -392,7 +440,9 @@ With NEWP, one that finished is not changed: the agent is using its name again."
              (setf (gethash id (session-tools session)) tool))
            (merge-fields tool update)
            (setf (tool-area tool)
-                 (add-area session (lambda (point) (draw-tool tool point))))))
+                 (add-area session (lambda (point) (draw-tool tool point))))
+           (add-item session :tool (area-start (tool-area tool)) (area-end (tool-area tool))
+                     :tool tool)))
     tool))
 
 (defun mark-unfinished-tools (session status)
@@ -474,6 +524,8 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
                                  :options options :callback callback)))
     (setf (question-area question)
           (add-area session (lambda (point) (draw-question session question point))))
+    (add-item session :question (area-start (question-area question)) (area-end (question-area question))
+              :question question)
     (alexandria:appendf (session-questions session) (list question))
     ;; On the screen, the message would cover the question.
     (unless (get-buffer-windows (session-buffer session))
@@ -631,7 +683,7 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
      (call-with-file-access
       session id :write (ref params "path")
       (lambda (path)
-        (write-text path (ref params "content"))
+        (write-text-reviewed path (ref params "content"))
         (object))))
     (t
      (respond-error (session-agent session) id +method-not-found+
@@ -663,7 +715,8 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
            (setf (area-draw (session-plan session)) draw)
            (redraw-area (session-plan session)))
           (t
-           (setf (session-plan session) (add-area session draw))))))
+           (setf (session-plan session) (add-area session draw))
+           (add-item session :plan (area-start (session-plan session)) (area-end (session-plan session)))))))
 
 (defun for-this-session-p (session params)
   "False for the news of a sub-agent, which has its own session."
@@ -693,7 +746,7 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
                        (block-text (ref update "content"))
                        'dim-attribute))
           ((or (is "tool_call") (is "tool_call_update"))
-           (update-tool session update :newp (is "tool_call")))
+           (review-tool-update session (update-tool session update :newp (is "tool_call"))))
           ((is "plan")
            (update-plan session (ref-list update "entries")))
           ((is "available_commands_update")
@@ -778,29 +831,32 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
   "The state goes first: the end of a long modeline is not visible."
   (let ((mode (current-mode-name session))
         (model (option-of-category session "model")))
-    (format nil " ~A~@[, ~D waiting~]~@[, ~A~]~@[, ~A~]~@[, ~D% full~] "
+    (format nil " ~A~@[, ~D waiting~]~@[, ~A~]~@[, ~A~]~@[, ~D% full~]~@[, ~D hunk~:P waiting~] "
             (cond ((session-questions session) "needs an answer")
                   ((session-cancelled-p session) "stopping")
-                  (t (string-downcase (session-state session))))
+                  (t (working-text session)))
             (and (session-waiting session) (length (session-waiting session)))
             (and mode (short-name mode))
             (and model (short-name (option-value-name model)))
-            (session-usage session))))
+            (session-usage session)
+            (let ((n (pending-hunk-count))) (and (plusp n) n)))))
 
 (defun on-error (session what)
   "A function that shows an error answer to WHAT."
   (lambda (code message data)
     (unless (eql code +connection-closed+) ; ON-EXIT tells it better
       (add-note session
-                (format nil "~A failed: ~A~@[ (~A)~]~@[~%~A~]"
+                (format nil "~A failed: ~A~@[ (~A)~]"
                         what message
                         (let ((details (or (ref data "details") (ref data "message"))))
-                          (and (stringp details) details))
-                        (when (eql code +auth-required+)
-                          "If you are not logged in, use the agent's own program in a terminal."))
-                'error-attribute))))
+                          (and (stringp details) details)))
+                'error-attribute)
+      (when (eql code +auth-required+)
+        (offer-login session)))))
 
 (defun on-exit (session code)
+  (unless (get-buffer-windows (session-buffer session))
+    (message "~A exited~@[ with code ~D~]" (session-name session) code))
   (end-session session
                (format nil "~A exited~@[ with code ~D~].~{~%    ~A~}"
                        (session-name session) code
@@ -814,27 +870,35 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
     ;; stops later, so that it gets the answers.
     (setf (session-state session) :closed)
     (cancel-questions session)
+    (image-session-closed session)
     (when (session-agent session)
       (stop-agent (session-agent session)))
     (mark-unfinished-tools session "stopped")
+    (finish-markdown-stream session)
     (add-note session note attribute)
     (return-waiting session)))
 
 (defun on-failed-start (session what)
-  "Like ON-ERROR, and end the session: without a start there is nothing to talk to."
+  "Like ON-ERROR; also ends the session, unless the error was an auth-required
+with a method the protocol itself can retry (OFFER-LOGIN's button), which
+stays open so that pressing it can start over."
   (lambda (code message data)
     (unless (eql code +connection-closed+)
       (funcall (on-error session what) code message data)
-      (end-session session "The conversation could not start."))))
+      (unless (and (eql code +auth-required+) (usable-auth-methods session))
+        (end-session session "The conversation could not start.")))))
 
 (defun open-session (name command directory &optional (start #'start-new))
   "Start COMMAND and return a session whose buffer is ready to show.
 START opens a new conversation or an old one, when the agent is ready."
-  (let* ((buffer (make-buffer (unique-buffer-name (format nil "*acp: ~A*" name))
+  (let* ((label (or (first (last (uiop:split-string (string-right-trim "/" directory)
+                                                     :separator "/")))
+                    directory))
+         (buffer (make-buffer (unique-buffer-name (format nil "*acp: ~A (~A)*" name label))
                               :enable-undo-p nil
                               :directory directory))
          (session (make-instance 'session :name name :directory directory
-                                         :buffer buffer :start start)))
+                                         :buffer buffer :start start :command command)))
     (handler-case
         (setf (session-agent session)
               (start-agent command
@@ -862,6 +926,7 @@ START opens a new conversation or an old one, when the agent is ready."
     (cond
       ((eql version +protocol-version+)
        (setf (session-capabilities session) (ref result "agentCapabilities"))
+       (setf (session-auth-methods session) (ref-list result "authMethods"))
        (funcall (session-start session) session))
       (t
        (end-session session
@@ -884,7 +949,8 @@ START opens a new conversation or an old one, when the agent is ready."
                        (t
                         (end-session session "The agent did not open a conversation."
                                      'error-attribute))))
-               (on-failed-start session "The new conversation")))
+               (on-failed-start session "The new conversation")
+               :extra (image-mcp-servers session)))
 
 (defun on-ready (session result)
   (setf (session-modes session) (ref-list result "modes" "availableModes")
@@ -1010,7 +1076,8 @@ START opens a new conversation or an old one, when the agent is ready."
                  (funcall (on-error session "Opening the conversation") code message data)
                  (unless (eql code +connection-closed+)
                    (setf (session-id session) nil)
-                   (start-new session)))))))
+                   (start-new session)))
+               :extra (image-mcp-servers session)))))
 
 ;;; Turns
 
@@ -1049,13 +1116,23 @@ START opens a new conversation or an old one, when the agent is ready."
         (session-cancelled-p session) nil
         (session-muted-p session) nil
         (session-plan session) nil)
-  (let ((point (session-output-point session))
-        (turn (incf (session-turn session))))
+  (reset-indicator (session-buffer session))
+  (finish-markdown-stream session)
+  ;; The '@' mentions of TEXT are read again here, not kept from when the message was
+  ;; typed: one that waited its turn, or came back after the user cancelled, must
+  ;; reflect what TEXT reads now, including a mention the user has since deleted.
+  (let* ((blocks (append (mention-blocks session text) blocks))
+         (point (session-output-point session))
+         (turn (incf (session-turn session))))
     (blank-line-at point)
-    (put point (format nil "> ~A" text) 'prompt-attribute)
-    (dolist (block blocks)
-      (put point (format nil "~%  [~A]" (or (ref block "resource" "uri") "with the selected text"))
-           'dim-attribute))
+    (with-point ((start point :right-inserting))
+      (put point (format nil "> ~A" text) 'prompt-attribute)
+      (dolist (block blocks)
+        (put point (format nil "~%  [~A]" (or (ref block "resource" "uri")
+                                              (ref block "uri")
+                                              "with the selected text"))
+             'dim-attribute))
+      (add-item session :user (copy-point start :right-inserting) (copy-point point :right-inserting)))
     (setf (session-stream session) :user)
     (prompt (session-agent session)
             (session-id session)
@@ -1072,6 +1149,7 @@ START opens a new conversation or an old one, when the agent is ready."
   (when (= (1+ turn) (session-turn session))
     (setf (session-muted-p session) nil))
   (when (= turn (session-turn session))
+    (finish-markdown-stream session)
     (when (eq :working (session-state session))
       (setf (session-state session) :ready
             (session-cancelled-p session) nil))
@@ -1084,13 +1162,18 @@ START opens a new conversation or an old one, when the agent is ready."
                       ((equal reason "max_turn_requests") "Stopped: too many steps in one turn."))))
       (when note
         (add-note session note)))
+    ;; A null REASON means the agent died or the message failed: ON-EXIT says so.
     (unless (or (session-waiting session)
-                (get-buffer-windows (session-buffer session)))
+                (get-buffer-windows (session-buffer session))
+                (null reason))
       (message "~A finished" (session-name session)))
     (send-waiting session)))
 
 (defun cancel-turn (session)
   "Ask the agent to stop. The second time, stop waiting for it."
+  ;; First: whichever branch below runs, or none of them (an early error, or
+  ;; nothing to do), a running evaluation must still be asked to stop.
+  (image-stop-all session "Stopped: the agent was asked to stop.")
   (when (and (session-draft-blocks session) (eq :ready (session-state session)))
     (setf (session-draft-blocks session) '())
     (add-note session "The selected text will not be sent.")
@@ -1110,7 +1193,11 @@ START opens a new conversation or an old one, when the agent is ready."
                                    (session-name session)))
          (setf (session-cancelled-p session) nil
                (session-muted-p session) t
-               (session-state session) :ready))
+               (session-state session) :ready)
+         ;; SEND-NOW clears MUTED-P when a new message is sent, and ON-TURN-END
+         ;; can too, on a late answer to the old turn: either would otherwise
+         ;; let "always" quietly survive being muted.
+         (image-clear-approval session))
         (t
          (setf (session-cancelled-p session) t)
          (cancel (session-agent session) (session-id session))
@@ -1119,5 +1206,6 @@ START opens a new conversation or an old one, when the agent is ready."
 (defun close-session (session)
   (when (session-open-p session)
     (setf (session-state session) :closed)
+    (image-session-closed session)
     (when (session-agent session)
       (stop-agent (session-agent session)))))
