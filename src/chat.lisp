@@ -36,15 +36,49 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
    (tools :initform (make-hash-table :test 'equal) :reader session-tools
           :documentation "Tool call id -> TOOL.")
    (plan :initform nil :accessor session-plan
-         :documentation "The area of the plan in this turn.")
+         :documentation "The area of the plan in this turn, in the transcript: every look.")
+   (plan-entries :initform nil :accessor session-plan-entries
+                 :documentation "The plan's steps, for the status line and C-c C-y's popup.
+NIL between turns that send none, and once the conversation ends: a
+leftover plan from an earlier, unrelated turn names no current step
+(STYLE-SESSION-CLOSED and SEND-NOW, below, both clear it).")
+   (look :initform :plain :accessor session-look
+         :documentation "*CHAT-LOOK* as it was when this session's buffer was set up
+\(STYLE-SET-UP-BUFFER, style.lisp\); read everywhere instead of the global,
+so changing it does not reach back into an open conversation.")
+   (turn-time :initform nil :accessor session-turn-time
+              :documentation "GET-UNIVERSAL-TIME when the current turn began (SEND-NOW), for
+every header drawn during it (style.lisp). NIL while loading an old
+conversation: its messages show no time, rather than the loading time.
+Also where WORKING-TEXT (style.lisp) counts the seconds from: one clock
+for both, not two.")
+   (animation-frame :initform 0 :accessor session-animation-frame
+                    :documentation "Which frame of *WORKING-ANIMATION* this session's own working
+indicator is on; advanced by the one shared timer, TICK-WORKING-ANIMATION
+(style.lisp), reset to 0 at the start of every turn.")
    (questions :initform '() :accessor session-questions
               :documentation "Questions without an answer, oldest first.")
+   (all-questions :initform '() :accessor session-all-questions
+                  :documentation "Every question this session has ever asked, answered or not:
+unlike QUESTIONS, never shortened, so a resize can still keep an answered
+question's frame the right width (style.lisp).")
    (modes :initform '() :accessor session-modes)
    (mode :initform nil :accessor session-mode)
+   (chosen-mode :initform nil :accessor session-chosen-mode
+                :documentation "The id of a mode the USER chose (M-x acp-set-mode),
+when the agent offers modes of its own, not through an option: carried by
+M-x acp-cd. NIL when the mode is the agent's own default, or came from
+anywhere other than the user choosing it here.")
    (options :initform '() :accessor session-options
             :documentation "Settings that the agent offers, such as the model.")
-   (usage :initform nil :accessor session-usage
-          :documentation "Percentage of the context window in use.")
+   (status :initform (make-status) :accessor session-status
+           :documentation "Everything the agent has sent about its model, effort,
+context, cost and tokens, each with where it came from and when it last changed.
+See src/status.lisp.")
+   (chosen-options :initform '() :accessor session-chosen-options
+                   :documentation "(id . value) of every setting the USER chose
+ (M-x acp-set-option, or a mode that is itself an option), oldest first:
+ carried by M-x acp-cd. Not what the agent set on its own, or its defaults.")
    (turn :initform 0 :accessor session-turn
          :documentation "Number of the current turn, to know a late answer.")
    (cancelled-p :initform nil :accessor session-cancelled-p
@@ -57,6 +91,23 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
             :documentation "True after abandoning a turn: what still comes is not wanted.")
    (loading-p :initform nil :accessor session-loading-p
               :documentation "True while the agent repeats an old conversation.")
+   (replaying-p :initform nil :accessor session-replaying-p
+                :documentation "True while M-x acp-cd's SESSION/LOAD repeats a
+conversation already in the buffer: unlike MUTED-P, only what would be
+drawn again (a message, a thought, a tool call, the plan) is dropped; a
+mode, a setting or the commands the agent announces are still kept.")
+   (settings-pending :initform 0 :accessor session-settings-pending
+                     :documentation "How many SESSION/SET_MODE or
+SESSION/SET_CONFIG_OPTION calls are still waiting for an answer: M-x
+acp-cd refuses to move while this is above zero, so it never carries a
+choice that may not really be in force yet.")
+   (carrying-p :initform nil :accessor session-carrying-p
+               :documentation "True for the whole span of CARRY-OVER-SETTINGS,
+after M-x acp-cd: SEND-PROMPT queues a message rather than send it while
+this is true, since only CARRY-OVER-SETTINGS itself empties that queue
+once it is done -- a plain M-X ACP-SET-MODE or M-x acp-set-option, which
+also raises SESSION-SETTINGS-PENDING but never empties SESSION-WAITING on
+its own, must not make SEND-PROMPT queue a message nobody would ever send.")
    (capabilities :initform nil :accessor session-capabilities)
    (auth-methods :initform nil :accessor session-auth-methods
                  :documentation "What INITIALIZE offered to log in with.")
@@ -67,7 +118,9 @@ For example ((\"opencode\" (\"mode\" . \"plan\"))). M-x acp-set-option shows the
    (commands :initform '() :accessor session-commands)
    (roots :initform '() :accessor session-roots
           :documentation "Where the agent may go without asking: (action . directory).")
-   (history :initform (lem/common/history:make-history) :reader session-history)
+   (history :initarg :history :initform (lem/common/history:make-history) :reader session-history
+            :documentation "Earlier messages, for M-p/M-n: a fresh one, unless
+M-x acp-cd passes the one of the conversation it moves.")
    (opened :initform (get-universal-time) :reader session-opened
            :documentation "When the conversation started, for M-x acp-list.")
    (serial :initform (incf *session-serial*) :reader session-serial
@@ -127,12 +180,22 @@ Undo must not touch that part, and must still find the text of the user after it
 (defmacro as-agent ((buffer) &body body)
   `(call-as-agent ,buffer (lambda () ,@body)))
 
+(defvar *current-speaker* nil
+  "Who PUT is writing for right now: :USER, :AGENT, :TOOL or :THOUGHT, or NIL.
+Only read in the BARS look, to colour the margin beside what is written.")
+
 (defun put (point text &optional attribute)
   "Insert read-only TEXT at POINT."
   (as-agent ((point-buffer point))
-    (if attribute
-        (insert-string point text :attribute attribute :read-only t)
-        (insert-string point text :read-only t))))
+    (let* ((session (buffer-session (point-buffer point)))
+           (start (and *current-speaker* session (eq (session-look session) :bars)
+                      (copy-point point :right-inserting))))
+      (if attribute
+          (insert-string point text :attribute attribute :read-only t)
+          (insert-string point text :read-only t))
+      (when start
+        (put-text-property start point 'acp-speaker *current-speaker*)
+        (delete-point start)))))
 
 (defun fresh-line-at (point)
   (unless (start-line-p point)
@@ -148,25 +211,32 @@ Undo must not touch that part, and must still find the text of the user after it
 
 (defstruct area
   "A piece of the buffer that is drawn again when it changes."
-  start end draw)
+  start end draw speaker)
 
-(defun add-area (session draw)
-  "Add an area in its own lines. DRAW is a function that writes at a point."
+(defun add-area (session draw &optional speaker)
+  "Add an area in its own lines. DRAW is a function that writes at a point.
+SPEAKER, when given, is who this area belongs to: :USER, :AGENT, :TOOL,
+:THOUGHT or :QUESTION. It decides the margin and header that STYLE.LISP
+draws in the BARS and CARDS looks; it does not matter, and draws nothing, in
+the default look."
   (finish-markdown-stream session)
-  (let ((point (session-output-point session)))
+  (let ((point (session-output-point session))
+        (*current-speaker* speaker))
     (if (eq :area (session-stream session))
         (fresh-line-at point)
         (blank-line-at point))
     (setf (session-stream session) :area)
+    (when speaker (open-segment session point speaker))
     (let ((start (copy-point point :right-inserting)))
       (funcall draw point)
       (make-area :start start
                    :end (copy-point point :right-inserting)
-                   :draw draw))))
+                   :draw draw :speaker speaker))))
 
 (defun redraw-area (area)
   (let ((start (area-start area))
-        (end (area-end area)))
+        (end (area-end area))
+        (*current-speaker* (area-speaker area)))
     (as-agent ((point-buffer start))
       (delete-between-points start end)
       ;; A newline always separates two areas, so no other point is here.
@@ -174,20 +244,31 @@ Undo must not touch that part, and must still find the text of the user after it
         (funcall (area-draw area) point)
         (move-point end point)))))
 
+(defun stream-speaker (key)
+  "Who KEY (the first item of a stream's key, from CHAT.LISP) is speaking for."
+  (case (first key)
+    (:message :agent)
+    (:thought :thought)
+    (:user :user)))
+
 (defun add-stream (session key text &optional attribute)
   "Add TEXT to the message KEY, or start that message."
-  (let ((point (session-output-point session)))
+  (let ((point (session-output-point session))
+        (*current-speaker* (stream-speaker key)))
     (cond
       ((not (equal key (session-stream session)))
        (finish-markdown-stream session)
        (blank-line-at point)
        (setf (session-stream session) key)
+       (open-segment session point *current-speaker*)
        (open-stream-item session point key))
       ;; KEY is unchanged, but late text for it arrived after its own item
-      ;; already closed (the turn ended, then more came): a blank line and an
-      ;; item of its own, the same as if the stream had just started.
+      ;; already closed (the turn ended, then more came): a blank line, a new
+      ;; header and an item of its own, the same as if the stream had just
+      ;; started.
       ((not (buffer-value (session-buffer session) 'open-item))
        (blank-line-at point)
+       (open-segment session point *current-speaker*)
        (open-stream-item session point key)))
     (if (and *render-markdown* (null attribute) (eq :message (first key)))
         (render-message-chunk session text)
@@ -213,7 +294,8 @@ Undo must not touch that part, and must still find the text of the user after it
         (move-point (session-output-point session) start)))
     (buffer-end (buffer-point buffer))
     (add-hook (variable-value 'before-change-functions :buffer buffer) 'protect-transcript)
-    (buffer-enable-undo buffer)))
+    (buffer-enable-undo buffer)
+    (style-set-up-buffer session)))
 
 (defun protect-transcript (point change)
   "Lem protects read-only characters, but not the end of a line above the prompt."
@@ -381,7 +463,7 @@ With EVERYTHINGP, also what the agent sent and is not in the rest."
           ((equal status "completed") "done")
           (t status))))
 
-(defun draw-tool (tool point)
+(defun draw-tool (session tool point)
   ;; A tool call folded into a group (reading.lisp) draws nothing: its own
   ;; area is left exactly as the deletion around it left it, and the group's
   ;; own line is what is on screen until it is unfolded again.
@@ -401,11 +483,15 @@ With EVERYTHINGP, also what the agent sent and is not in the rest."
                       ((<= (length lines) *tool-lines*) lines)
                       (t (subseq lines 0 *tool-lines*))))
          (hidden (- (length lines) (length shown)))
-         (start (copy-point point :right-inserting)))
-    (put point (format nil "[~A] " (tool-status-text tool))
-         (if (equal status "failed") 'error-attribute 'dim-attribute))
-    (put point (one-line (or (tool-ref tool "title") (tool-ref tool "kind") "tool"))
-         'title-attribute)
+         (start (copy-point point :right-inserting))
+         (state-attribute (if (equal status "failed") 'error-attribute 'dim-attribute)))
+    (if (eq (session-look session) :cards)
+        (put-card-tool-line point (one-line (or (tool-ref tool "title") (tool-ref tool "kind") "tool"))
+                            (tool-status-text tool) state-attribute)
+        (progn
+          (put point (format nil "[~A] " (tool-status-text tool)) state-attribute)
+          (put point (one-line (or (tool-ref tool "title") (tool-ref tool "kind") "tool"))
+               'title-attribute)))
     (put-lines point shown)
     (when (or (plusp hidden) (and (tool-open-p tool) (plusp hideable)))
       (put point (format nil "~%    "))
@@ -440,7 +526,7 @@ With NEWP, one that finished is not changed: the agent is using its name again."
              (setf (gethash id (session-tools session)) tool))
            (merge-fields tool update)
            (setf (tool-area tool)
-                 (add-area session (lambda (point) (draw-tool tool point))))
+                 (add-area session (lambda (point) (draw-tool session tool point)) :tool))
            (add-item session :tool (area-start (tool-area tool)) (area-end (tool-area tool))
                      :tool tool)))
     tool))
@@ -455,8 +541,13 @@ With NEWP, one that finished is not changed: the agent is using its name again."
 ;;; Questions
 
 (defstruct question
-  "TITLE and LINES are functions: an agent may ask first and give the details later."
+  "TITLE and LINES are functions: an agent may ask first and give the details later.
+FRAME-TOP and FRAME-BOTTOM are the frame's own two lines, in BARS and
+CARDS: their own small AREAs, so a resize can keep them the right width
+without ever touching AREA (the question's body), and so without ever
+moving a point inside it (style.lisp)."
   title lines options callback area tool one-per-line
+  frame-top frame-bottom
   (answer nil))
 
 (defstruct option
@@ -494,39 +585,66 @@ With NEWP, one that finished is not changed: the agent is using its name again."
         :sum (max 1 (ceiling (length text) 80))))
 
 (defun draw-question (session question point)
-  (put point (format nil "? ~A" (funcall (question-title question))) 'question-attribute)
-  (let ((lines (funcall (question-lines question))))
-    (put-lines point lines)
-    (when (< *long-question* (screen-lines lines))
-      (put point (format nil "~%    (About ~D lines: read them from the question mark)"
-                         (screen-lines lines))
-           'question-attribute)))
-  (put point (format nil "~%    "))
-  (if (question-answer question)
-      (put point (format nil "-> ~A" (question-answer question)) 'dim-attribute)
-      (loop :for option :in (question-options question)
-            :for number :from 1
-            :do (let ((option option))
-                  (put-button point
-                              (format nil "[~D] ~A" number (option-label option))
-                              'question-attribute
-                              (lambda () (answer session question option))))
-                (put point (if (question-one-per-line question)
-                               (format nil "~%    ")
-                               "   ")))))
+  ;; In BARS and CARDS, a question cannot be missed: a framed box above and
+  ;; below it, on their own lines, and its choices each on their own line.
+  ;; What it asks does not change: the title and the lines are exactly what
+  ;; PLAIN shows. The frame's own two lines are their own small AREAs (kept
+  ;; on QUESTION itself), redrawn on a resize without ever touching this
+  ;; body or moving a point inside it.
+  (let* ((framed (not (eq (session-look session) :plain))))
+    (when framed
+      (let ((start (copy-point point :right-inserting)))
+        (put-frame-top point (chat-width session))
+        (setf (question-frame-top question)
+              (make-area :start start :end (copy-point point :right-inserting)
+                        :draw (lambda (p) (put-frame-top p (chat-width session)))
+                        :speaker :question)))
+      (put point (string #\Newline)))
+    (put point (format nil "? ~A" (funcall (question-title question))) 'question-attribute)
+    (let ((lines (funcall (question-lines question))))
+      (put-lines point lines)
+      (when (< *long-question* (screen-lines lines))
+        (put point (format nil "~%    (About ~D lines: read them from the question mark)"
+                           (screen-lines lines))
+             'question-attribute)))
+    (put point (format nil "~%    "))
+    (if (question-answer question)
+        (put point (format nil "-> ~A" (question-answer question)) 'dim-attribute)
+        (loop :for option :in (question-options question)
+              :for number :from 1
+              :do (let ((option option))
+                    (put-button point
+                                (format nil "[~D] ~A" number (option-label option))
+                                'question-attribute
+                                (lambda () (answer session question option))))
+                  (put point (if (or framed (question-one-per-line question))
+                                 (format nil "~%    ")
+                                 "   "))))
+    (when framed
+      (put point (string #\Newline))
+      (let ((start (copy-point point :right-inserting)))
+        (put-frame-bottom point (chat-width session))
+        (setf (question-frame-bottom question)
+              (make-area :start start :end (copy-point point :right-inserting)
+                        :draw (lambda (p) (put-frame-bottom p (chat-width session)))
+                        :speaker :question))))))
 
 (defun ask (session title lines options callback &key tool one-per-line)
   "Ask the user something. CALLBACK gets the value of the option, or NIL if cancelled.
-TITLE and LINES can be functions. The question is drawn again when TOOL changes."
+TITLE and LINES can be functions. The question is drawn again when TOOL changes.
+Clears any popup message first — C-c C-y's plan, say — so nothing of ours
+is ever left covering a question that just arrived."
+  (clear-message)
   (let ((question (make-question :title (if (functionp title) title (constantly title))
                                  :lines (if (functionp lines) lines (constantly lines))
                                  :tool tool :one-per-line one-per-line
                                  :options options :callback callback)))
     (setf (question-area question)
-          (add-area session (lambda (point) (draw-question session question point))))
+          (add-area session (lambda (point) (draw-question session question point)) :question))
     (add-item session :question (area-start (question-area question)) (area-end (question-area question))
               :question question)
     (alexandria:appendf (session-questions session) (list question))
+    (alexandria:appendf (session-all-questions session) (list question))
     ;; On the screen, the message would cover the question.
     (unless (get-buffer-windows (session-buffer session))
       (message "~A asks: ~A" (session-name session)
@@ -710,19 +828,31 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
            (when (equal status "completed") 'dim-attribute)))))
 
 (defun update-plan (session entries)
+  ;; The plan is part of the transcript in every look, not in a window of its
+  ;; own (style.lisp says why). STYLE-UPDATE-PLAN only keeps the status line's own
+  ;; summary current.
   (let ((draw (lambda (point) (draw-plan entries point))))
     (cond ((session-plan session)
            (setf (area-draw (session-plan session)) draw)
            (redraw-area (session-plan session)))
           (t
            (setf (session-plan session) (add-area session draw))
-           (add-item session :plan (area-start (session-plan session)) (area-end (session-plan session)))))))
+           (add-item session :plan (area-start (session-plan session)) (area-end (session-plan session))))))
+  (style-update-plan session entries))
 
 (defun for-this-session-p (session params)
   "False for the news of a sub-agent, which has its own session."
   (or (null (session-id session))
       (null (ref params "sessionId"))
       (equal (session-id session) (ref params "sessionId"))))
+
+(defparameter *drawn-update-kinds*
+  '("agent_message_chunk" "user_message_chunk" "agent_thought_chunk"
+    "tool_call" "tool_call_update" "plan")
+  "SESSION/UPDATE kinds that put something new on the screen: dropped, not
+drawn again, while SESSION-REPLAYING-P, since the text is already there
+from before M-x acp-cd. Everything else (the commands the agent announces,
+a mode or a setting, the usage) still updates SESSION as usual.")
 
 (defun on-notification (session method params)
   (when (and (equal method "session/update")
@@ -732,6 +862,8 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
            (kind (ref update "sessionUpdate")))
       (flet ((is (name) (equal kind name)))
         (cond
+          ((and (session-replaying-p session) (member kind *drawn-update-kinds* :test #'equal))
+           (values))
           ((is "agent_message_chunk")
            (add-stream session (list :message (ref update "messageId"))
                        (block-text (ref update "content"))))
@@ -754,11 +886,8 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
           ((is "current_mode_update")
            (setf (session-mode session) (ref update "currentModeId")))
           ((is "config_option_update")
-           (setf (session-options session) (ref-list update "configOptions")))
-          ((is "usage_update")
-           (let ((used (ref update "used")) (size (ref update "size")))
-             (when (and (realp used) (realp size) (plusp size))
-               (setf (session-usage session) (round (* 100 used) size))))))))))
+           (setf (session-options session) (ref-list update "configOptions")))))
+      (note-session-update session kind update))))
 
 ;;; Settings of the session, such as the model
 
@@ -780,12 +909,26 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
   (find category (session-options session)
         :key (lambda (option) (ref option "category")) :test #'equal))
 
-(defun change-option (session option-id value)
+(defun change-option (session option-id value &optional user-chosen)
+  "Ask the agent to set OPTION-ID to VALUE. With USER-CHOSEN, remember that
+the user picked it (M-x acp-cd carries only these), once the agent confirms it.
+SESSION-SETTINGS-PENDING counts this call, so M-x acp-cd can refuse to move
+while it is still unanswered."
+  (incf (session-settings-pending session))
   (set-option (session-agent session) (session-id session) option-id value
               (lambda (result)
+                (decf (session-settings-pending session))
+                (when user-chosen
+                  (setf (session-chosen-options session)
+                        (cons (cons option-id value)
+                              (remove option-id (session-chosen-options session)
+                                      :key #'car :test #'equal))))
                 (when (ref-list result "configOptions")
-                  (setf (session-options session) (ref-list result "configOptions"))))
-              (on-error session "The change of settings")))
+                  (setf (session-options session) (ref-list result "configOptions")))
+                (note-change-result session result))
+              (lambda (code message data)
+                (decf (session-settings-pending session))
+                (funcall (on-error session "The change of settings") code message data))))
 
 ;;; Life of a session
 
@@ -808,38 +951,31 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
            (setf *last-redraw* now)
            (redraw-display)))))))
 
-(defun current-mode-name (session)
-  (let ((option (option-of-category session "mode")))
-    (if option
-        (option-value-name option)
-        (ref (find (session-mode session) (session-modes session)
-                   :key (lambda (mode) (ref mode "id")) :test #'equal)
-             "name"))))
-
-(defun short-name (name)
-  "NAME without its provider and its comment, for the modeline."
+(defun strip-provider-and-comment (name)
+  "NAME without its provider (\"X / \") or its comment (\" (...)\"), the
+parts of a long model name that are safe to drop before any other
+shortening: STATUS-LINE's own narrow-window cut (SHORTEN-MIDDLE) must start
+from this, never from the raw name, or it cuts into the part worth keeping
+to make room for a provider or a comment it was about to drop anyway."
   (let* ((name (text-of name))
          (slash (search " / " name))
          (name (if slash (subseq name (+ slash 3)) name))
-         (comment (search " (" name))
-         (name (if comment (subseq name 0 comment) name)))
-    (if (< 24 (length name))
-        (format nil "~A..." (subseq name 0 21))
+         (comment (search " (" name)))
+    (if comment (subseq name 0 comment) name)))
+
+(defun short-name (name)
+  "NAME without its provider and its comment, for the modeline. Counted in
+columns, not characters: a wide one (for example, in Japanese) counts for
+two, the way it actually prints."
+  (let ((name (strip-provider-and-comment name)))
+    (if (< 24 (string-width name))
+        (format nil "~A..." (subseq name 0 (or (wide-index name 21) (length name))))
         name)))
 
-(defun status-text (session)
-  "The state goes first: the end of a long modeline is not visible."
-  (let ((mode (current-mode-name session))
-        (model (option-of-category session "model")))
-    (format nil " ~A~@[, ~D waiting~]~@[, ~A~]~@[, ~A~]~@[, ~D% full~]~@[, ~D hunk~:P waiting~] "
-            (cond ((session-questions session) "needs an answer")
-                  ((session-cancelled-p session) "stopping")
-                  (t (working-text session)))
-            (and (session-waiting session) (length (session-waiting session)))
-            (and mode (short-name mode))
-            (and model (short-name (option-value-name model)))
-            (session-usage session)
-            (let ((n (pending-hunk-count))) (and (plusp n) n)))))
+(defun status-text (session &optional width)
+  "The status line, cut to WIDTH columns when given. Its parts live in
+status.lisp: see STATUS-LINE."
+  (status-line session width))
 
 (defun on-error (session what)
   "A function that shows an error answer to WHAT."
@@ -871,6 +1007,7 @@ TITLE and LINES can be functions. The question is drawn again when TOOL changes.
     (setf (session-state session) :closed)
     (cancel-questions session)
     (image-session-closed session)
+    (style-session-closed session)
     (when (session-agent session)
       (stop-agent (session-agent session)))
     (mark-unfinished-tools session "stopped")
@@ -888,12 +1025,16 @@ stays open so that pressing it can start over."
       (unless (and (eql code +auth-required+) (usable-auth-methods session))
         (end-session session "The conversation could not start.")))))
 
+(defun directory-label (directory)
+  "The last part of DIRECTORY, short enough for a buffer name: what M-x
+acp-list also shows as the project."
+  (or (first (last (uiop:split-string (string-right-trim "/" directory) :separator "/")))
+      directory))
+
 (defun open-session (name command directory &optional (start #'start-new))
   "Start COMMAND and return a session whose buffer is ready to show.
 START opens a new conversation or an old one, when the agent is ready."
-  (let* ((label (or (first (last (uiop:split-string (string-right-trim "/" directory)
-                                                     :separator "/")))
-                    directory))
+  (let* ((label (directory-label directory))
          (buffer (make-buffer (unique-buffer-name (format nil "*acp: ~A (~A)*" name label))
                               :enable-undo-p nil
                               :directory directory))
@@ -914,8 +1055,8 @@ START opens a new conversation or an old one, when the agent is ready."
         (editor-error "~A did not start: ~A" name condition)))
     (set-up-buffer session)
     (add-note session
-              (format nil "~A in ~A~:[~;~%It is not one project, so every file asks first.~]"
-                              name directory (too-wide-p directory)))
+              (format nil "~A in ~A~:[~;~%~A~]" name directory (too-wide-p directory)
+                      *too-wide-legend*))
     (initialize (session-agent session)
                 (lambda (result) (on-initialized session result))
                 (on-failed-start session "The start"))
@@ -927,6 +1068,7 @@ START opens a new conversation or an old one, when the agent is ready."
       ((eql version +protocol-version+)
        (setf (session-capabilities session) (ref result "agentCapabilities"))
        (setf (session-auth-methods session) (ref-list result "authMethods"))
+       (note-agent-info session (ref result "agentInfo"))
        (funcall (session-start session) session))
       (t
        (end-session session
@@ -934,7 +1076,14 @@ START opens a new conversation or an old one, when the agent is ready."
                             (session-name session) version +protocol-version+)
                     'error-attribute)))))
 
-(defun start-new (session)
+(defun start-new (session &optional on-ready-extra)
+  "Open a brand new conversation. ON-READY-EXTRA, when given, is called with
+SESSION once it is ready, after everything else here: M-x acp-cd uses it to
+set the mode and settings the user had chosen again. In that case
+ON-READY-EXTRA, not this function, decides when to send what is waiting
+(it may be asynchronous, such as CARRY-OVER-SETTINGS, which must answer
+before a queued message goes out in the right mode); with no ON-READY-EXTRA
+at all, nothing else needs to decide this, so SEND-WAITING runs right away."
   (new-session (session-agent session)
                (session-directory session)
                (lambda (result)
@@ -942,10 +1091,18 @@ START opens a new conversation or an old one, when the agent is ready."
                         (setf (session-id session) (ref result "sessionId"))
                         ;; Before the messages that wait, which must use them.
                         (setf (session-options session) (ref-list result "configOptions"))
+                        ;; Before the loop below, which must know whether "model" is one
+                        ;; of these options or only ever in RESULT's own "models" field.
+                        (note-models session (ref result "models"))
                         (loop :for (id . value) :in (rest (assoc (session-name session) *options*
                                                                  :test #'equal))
-                              :do (change-option session id value))
-                        (on-ready session result))
+                              :do (if (equal id "model")
+                                      (change-model session value)
+                                      (change-option session id value)))
+                        (on-ready session result)
+                        (if on-ready-extra
+                            (funcall on-ready-extra session)
+                            (send-waiting session)))
                        (t
                         (end-session session "The agent did not open a conversation."
                                      'error-attribute))))
@@ -953,11 +1110,16 @@ START opens a new conversation or an old one, when the agent is ready."
                :extra (image-mcp-servers session)))
 
 (defun on-ready (session result)
+  "SESSION is ready: its modes and options, as of this exchange. Does not
+send what is waiting: callers that have their own settings to set again
+first (M-x acp-cd) must call SEND-WAITING themselves, once that is done,
+so that a message queued during the move goes out in the right mode."
   (setf (session-modes session) (ref-list result "modes" "availableModes")
         (session-mode session) (ref result "modes" "currentModeId")
         (session-options session) (ref-list result "configOptions")
         (session-state session) :ready)
-  (send-waiting session))
+  (note-options session)
+  (note-models session (ref result "models")))
 
 ;;; Old conversations
 
@@ -1070,7 +1232,8 @@ START opens a new conversation or an old one, when the agent is ready."
                  (add-note session (if loadp
                                        "The conversation continues here."
                                        "The agent remembers the conversation, but cannot show it."))
-                 (on-ready session result))
+                 (on-ready session result)
+                 (send-waiting session))
                (lambda (code message data)
                  (done)
                  (funcall (on-error session "Opening the conversation") code message data)
@@ -1082,7 +1245,17 @@ START opens a new conversation or an old one, when the agent is ready."
 ;;; Turns
 
 (defun send-prompt (session text &optional blocks)
-  "Send TEXT, and BLOCKS of extra context, as one message, now or when the agent is free."
+  "Send TEXT, and BLOCKS of extra context, as one message, now or when the
+agent is free. :READY is not enough on its own while SESSION-CARRYING-P:
+M-x acp-cd's own CARRY-OVER-SETTINGS is still setting a mode or a setting
+the user had chosen again, and sending now could go out in whatever the
+agent's own default is instead -- CARRY-OVER-SETTINGS is also the only
+caller that ever empties SESSION-WAITING again, once it is done. An
+ordinary M-x acp-set-mode or M-x acp-set-option also raises
+SESSION-SETTINGS-PENDING (so M-x acp-cd still refuses to move while either
+is still unanswered), but neither empties SESSION-WAITING on its own, so
+checking that counter here, instead of SESSION-CARRYING-P, would queue a
+message forever after a plain setting change with nothing left to send it."
   (ecase (session-state session)
     (:closed (editor-error "This conversation has ended"))
     ((:starting :working)
@@ -1090,7 +1263,9 @@ START opens a new conversation or an old one, when the agent is ready."
      (message "Waiting for ~A: ~A" (session-name session)
               (text-of (one-line text))))
     (:ready
-     (send-now session text blocks))))
+     (if (session-carrying-p session)
+         (alexandria:appendf (session-waiting session) (list (cons text blocks)))
+         (send-now session text blocks)))))
 
 (defun send-waiting (session)
   (when (and (session-waiting session) (eq :ready (session-state session)))
@@ -1115,16 +1290,33 @@ START opens a new conversation or an old one, when the agent is ready."
   (setf (session-state session) :working
         (session-cancelled-p session) nil
         (session-muted-p session) nil
-        (session-plan session) nil)
-  (reset-indicator (session-buffer session))
+        (session-plan session) nil
+        ;; A turn that sends no plan of its own must not keep showing an
+        ;; earlier, unrelated one: cleared here, at the start, not left
+        ;; for UPDATE-PLAN to overwrite only if this turn happens to call
+        ;; it.
+        (session-plan-entries session) nil
+        ;; A resumed conversation's old messages arrive straight through
+        ;; ON-NOTIFICATION, never through here, so this never runs while
+        ;; SESSION-LOADING-P is true: they keep SESSION-TURN-TIME's
+        ;; initial NIL, and so no time at all (style.lisp).
+        (session-turn-time session) (get-universal-time)
+        ;; Each new turn restarts the working animation's own cycle.
+        (session-animation-frame session) 0)
+  ;; A new turn's own tokens are not known yet: the last one's must not say
+  ;; otherwise while this one works, or linger if this one sends none.
+  (forget-status session :turn-tokens)
+  (ensure-working-timer)
   (finish-markdown-stream session)
   ;; The '@' mentions of TEXT are read again here, not kept from when the message was
   ;; typed: one that waited its turn, or came back after the user cancelled, must
   ;; reflect what TEXT reads now, including a mention the user has since deleted.
   (let* ((blocks (append (mention-blocks session text) blocks))
          (point (session-output-point session))
-         (turn (incf (session-turn session))))
+         (turn (incf (session-turn session)))
+         (*current-speaker* :user))
     (blank-line-at point)
+    (open-segment session point :user)
     (with-point ((start point :right-inserting))
       (put point (format nil "> ~A" text) 'prompt-attribute)
       (dolist (block blocks)
@@ -1137,7 +1329,9 @@ START opens a new conversation or an old one, when the agent is ready."
     (prompt (session-agent session)
             (session-id session)
             (cons (object "type" "text" "text" text) blocks)
-            (lambda (result) (on-turn-end session turn (ref result "stopReason")))
+            (lambda (result)
+              (note-turn-usage session turn (ref result "usage"))
+              (on-turn-end session turn (ref result "stopReason")))
             (lambda (code message data)
               (when (= turn (session-turn session))
                 (return-waiting session)
@@ -1207,5 +1401,6 @@ START opens a new conversation or an old one, when the agent is ready."
   (when (session-open-p session)
     (setf (session-state session) :closed)
     (image-session-closed session)
+    (style-session-closed session)
     (when (session-agent session)
       (stop-agent (session-agent session)))))

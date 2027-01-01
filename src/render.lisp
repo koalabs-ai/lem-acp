@@ -1,4 +1,4 @@
-;;;; Markdown, and what a working agent looks like.
+;;;; Markdown.
 ;;;;
 ;;;; A message chunk is fed into a small state machine, one character at a time.
 ;;;; Most marks (bold, italic, code) are drawn live: as soon as "**" arrives, the
@@ -692,50 +692,10 @@ the text of a link can say anything, so only the address can be trusted."
              (lambda (value) (when value (open-url address))))
         (message "~A" (visible address)))))
 
-;;; While the agent works: a moving indicator and the seconds, in the modeline
-
-(defparameter *spinner-frames* #("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏"))
-(defparameter *spinner-interval* 1000 "Milliseconds between frames of the working indicator.")
-
-(defstruct indicator timer (frame 0) start)
-
-(defun tick-indicator (buffer)
-  "Advance the spinner, or stop it once the session is no longer working or shown."
-  (let* ((indicator (buffer-value buffer 'indicator))
-         (session (and indicator (buffer-session buffer))))
-    (when indicator
-      (if (and session (eq :working (session-state session)) (get-buffer-windows buffer))
-          (setf (indicator-frame indicator)
-                (mod (1+ (indicator-frame indicator)) (length *spinner-frames*)))
-          (progn (stop-timer (indicator-timer indicator))
-                 (setf (buffer-value buffer 'indicator) nil))))))
-
-(defun start-indicator (buffer)
-  (let ((indicator (make-indicator :start (or (buffer-value buffer 'working-since)
-                                              (get-internal-real-time)))))
-    (setf (indicator-timer indicator)
-          (start-timer (make-timer (lambda () (tick-indicator buffer))) *spinner-interval* :repeat t)
-          (buffer-value buffer 'indicator) indicator)
-    indicator))
-
-(defun reset-indicator (buffer)
-  "A new turn begins: count the seconds from here, not from the turn before."
-  (let ((now (get-internal-real-time)))
-    (setf (buffer-value buffer 'working-since) now)
-    (let ((indicator (buffer-value buffer 'indicator)))
-      (when indicator (setf (indicator-start indicator) now)))))
-
-(defun working-text (session)
-  "\"working\", with a moving indicator and the seconds, while SESSION works.
-Otherwise the plain name of the state."
-  (if (not (eq :working (session-state session)))
-      (string-downcase (session-state session))
-      (let* ((buffer (session-buffer session))
-             (indicator (or (buffer-value buffer 'indicator) (start-indicator buffer))))
-        (format nil "working ~A ~Ds"
-                (aref *spinner-frames* (indicator-frame indicator))
-                (round (/ (- (get-internal-real-time) (indicator-start indicator))
-                          internal-time-units-per-second))))))
+;;; While the agent works: the animation and the seconds, in the modeline.
+;;; WORKING-TEXT, *WORKING-ANIMATION* and the rest of it are in style.lisp,
+;;; with the other look settings; WORKING-TEXT is called from STATUS-TEXT
+;;; (chat.lisp).
 
 ;;; Tool calls: open and close one, or all of them
 

@@ -46,9 +46,10 @@ but with a command of our choosing (for a question of several lines)."
        (unwind-protect (progn ,@body)
          (uiop:delete-directory-tree (uiop:ensure-directory-pathname ,directory) :validate t)))))
 
-(defun open-fake (directory)
-  "Open a conversation with the fake agent in DIRECTORY, and wait until it is ready."
-  (let ((session (lem-acp::open-session "fake" *fake-agent* directory #'lem-acp::start-new)))
+(defun open-fake (directory &optional (name "fake"))
+  "Open a conversation with the fake agent in DIRECTORY, named NAME, and
+wait until it is ready."
+  (let ((session (lem-acp::open-session name *fake-agent* directory #'lem-acp::start-new)))
     (run-events (state-p session :ready))
     session))
 
@@ -58,10 +59,16 @@ but with a command of our choosing (for a question of several lines)."
     (lem:delete-buffer (lem-acp::session-buffer session))))
 
 (defmacro with-fake-sessions ((&rest names) (directory) &body body)
-  "Bind each of NAMES to a ready conversation in a fresh temporary project, and
-close all of them afterwards."
+  "Bind each of NAMES to a ready conversation in a fresh temporary project,
+and close all of them afterwards. With more than one, each gets its own
+name (its own symbol, downcased), so a test that tells two conversations
+apart by NAME has something to tell apart; a single one keeps the plain
+\"fake\" other tests already expect to see."
   `(with-temporary-directory (,directory)
-     (let ,(loop :for name :in names :collect `(,name (open-fake ,directory)))
+     (let ,(loop :for name :in names
+                :collect `(,name (open-fake ,directory
+                                            ,(if (rest names) (string-downcase (symbol-name name))
+                                                 "fake"))))
        (unwind-protect (progn ,@body)
          (close-all ,@names)))))
 
@@ -375,6 +382,206 @@ close all of them afterwards."
             (lem-acp::close-session session)
             (lem:delete-buffer (lem-acp::session-buffer session)))
           (lem:delete-buffer marker))))))
+
+;;; A short status of another conversation, in every window that is not
+;;; itself a chat: which one GLOBAL-STATUS picks, and what it says.
+
+(defmacro with-marker-window ((window) &body body)
+  "Switch to a plain buffer with no session of its own, and bind WINDOW to
+its window: GLOBAL-STATUS must still compute something for a window like
+this one, which most windows in a real editing session are."
+  `(let ((marker (lem:make-buffer "*sessions-test marker*" :temporary t)))
+     (unwind-protect
+          (progn
+            (lem:switch-to-window (lem:pop-to-buffer marker))
+            (let ((,window (lem:current-window)))
+              ,@body))
+       (lem:delete-buffer marker))))
+
+(deftest global-status-is-empty-with-nothing-open
+  (with-test-environment
+    (with-marker-window (window)
+      (ok (equal "" (lem-acp::global-status window))))))
+
+(deftest global-status-is-empty-in-a-chat-buffer-of-its-own
+  (with-test-environment
+    (with-fake-sessions (one) (directory)
+      (lem:switch-to-window (lem:pop-to-buffer (lem-acp::session-buffer one)))
+      (ok (equal "" (lem-acp::global-status (lem:current-window)))))))
+
+(deftest global-status-an-asking-conversation-wins-over-a-working-one
+  (with-test-environment
+    (with-fake-sessions (one two) (directory)
+      (lem-acp::send-prompt one "slow")
+      (run-events (lambda () (eq :working (lem-acp::session-state one))))
+      (lem-acp::send-prompt two "permission")
+      (run-events (asked-p two))
+      (with-marker-window (window)
+        (let ((text (lem-acp::global-status window)))
+          (ok (search "two asks 1" text))
+          (ok (not (search "one working" text)))))
+      (lem-acp::cancel-turn one)
+      (run-events (state-p one :ready))
+      (answer-first two))))
+
+(deftest global-status-names-the-working-session-as-one-phrase
+  (with-test-environment
+    (with-fake-sessions (one) (directory)
+      (lem-acp::send-prompt one "slow")
+      (run-events (lambda () (eq :working (lem-acp::session-state one))))
+      (with-marker-window (window)
+        (let ((text (lem-acp::global-status window)))
+          ;; One phrase, no " · " between the name and its own state: "fake
+          ;; working 0:03", never "fake · working 0:03".
+          (ok (search (format nil "~A working " (lem-acp::session-name one)) text))))
+      (lem-acp::cancel-turn one)
+      (run-events (state-p one :ready)))))
+
+(deftest global-status-the-longest-working-wins-not-the-most-recently-started
+  (with-test-environment
+    (with-fake-sessions (one two) (directory)
+      (lem-acp::send-prompt one "slow")
+      (run-events (lambda () (eq :working (lem-acp::session-state one))))
+      (lem-acp::send-prompt two "slow")
+      (run-events (lambda () (eq :working (lem-acp::session-state two))))
+      (with-marker-window (window)
+        (ok (search "one working" (lem-acp::global-status window))))
+      (lem-acp::cancel-turn one)
+      (lem-acp::cancel-turn two)
+      (run-events (state-p one :ready))
+      (run-events (state-p two :ready)))))
+
+(deftest global-status-falls-back-to-the-most-recently-visited-not-the-oldest
+  (with-test-environment
+    (with-fake-sessions (one two) (directory)
+      ;; ONE is the older of the two (opened first); visiting TWO (the
+      ;; newer) is what UNBURY-BUFFER itself records — the same thing
+      ;; actually switching to its window does, without this test also
+      ;; depending on exactly how many windows that switch happens to split.
+      (lem:unbury-buffer (lem-acp::session-buffer two))
+      (with-marker-window (window)
+        (let ((text (lem-acp::global-status window)))
+          (ok (search "two" text))
+          (ok (not (search "one " text))))))))
+
+(deftest global-status-does-not-survive-its-own-conversation-ending
+  (with-test-environment
+    (with-fake-sessions (one) (directory)
+      (with-marker-window (window)
+        (ok (search (lem-acp::session-name one) (lem-acp::global-status window))))
+      (lem-acp::end-session one "Over.")
+      (with-marker-window (window)
+        (ok (equal "" (lem-acp::global-status window)))))))
+
+(deftest global-status-reflects-a-new-question-right-away-not-a-stale-choice
+  (with-test-environment
+    (with-fake-sessions (one two) (directory)
+      (with-marker-window (window)
+        (ok (not (search "asks" (lem-acp::global-status window)))))
+      (lem-acp::send-prompt two "permission")
+      (run-events (asked-p two))
+      ;; No delay at all between the two calls: if the choice of which
+      ;; conversation to show were still cached for a moment, this would
+      ;; still show the old answer.
+      (with-marker-window (window)
+        (ok (search "two asks 1" (lem-acp::global-status window))))
+      (answer-first two))))
+
+(deftest global-status-names-the-seconds-correctly-not-some-huge-garbage-number
+  (with-test-environment
+    (with-fake-sessions (one) (directory)
+      (lem-acp::send-prompt one "slow")
+      (run-events (lambda () (eq :working (lem-acp::session-state one))))
+      (decf (lem-acp::session-turn-time one) 5)
+      (with-marker-window (window)
+        (let ((text (lem-acp::global-status window)))
+          (ok (search "0:05" text))
+          (ok (not (search "9999" text)))))
+      (lem-acp::cancel-turn one)
+      (run-events (state-p one :ready)))))
+
+(deftest the-timer-stays-for-the-global-status-with-no-chat-on-screen
+  ;; The seconds in another window's modeline only move while the shared timer
+  ;; redraws; with nothing on screen that counts them, it must stop.
+  (with-test-environment
+    (with-fake-sessions (one) (directory)
+      (lem-acp::send-prompt one "slow")
+      (run-events (lambda () (eq :working (lem-acp::session-state one))))
+      (with-marker-window (window)
+        (ok (search "working" (lem-acp::global-status window)))
+        (ok lem-acp::*working-timer*)
+        (lem-acp::tick-working-animation)
+        (ok lem-acp::*working-timer* "the global status still counts the seconds")
+        (ok (eql lem-acp::*working-interval-still* lem-acp::*working-timer-interval*)
+            "once a second: only the seconds move")
+        (testing "with the global status off, nothing on screen would change"
+          (let ((lem-acp:*global-status* nil))
+            (lem-acp::tick-working-animation)
+            (ok (not lem-acp::*working-timer*)))))
+      (lem-acp::cancel-turn one)
+      (run-events (state-p one :ready)))))
+
+(deftest global-status-trailer-is-always-a-plain-count-never-a-claim-about-who-asks
+  (with-test-environment
+    (with-fake-sessions (one two three) (directory)
+      (with-marker-window (window)
+        ;; ONE is shown (ready, the most recently visited); the other two,
+        ;; neither asking anything yet, are just a count.
+        (ok (search "+2" (lem-acp::global-status window))))
+      (lem-acp::send-prompt two "permission")
+      (run-events (asked-p two))
+      (lem-acp::send-prompt three "permission")
+      (run-events (asked-p three))
+      (with-marker-window (window)
+        ;; TWO is shown now (the oldest of the two that ask); its own "asks
+        ;; 1" is its own state, never the trailer — the trailer still only
+        ;; counts THREE, never says that it, too, asks something.
+        (ok (search "two asks 1 · +2" (lem-acp::global-status window))))
+      (answer-first two)
+      (answer-first three))))
+
+(deftest global-status-text-drops-the-tokens-then-the-context-then-the-trailer-before-the-name
+  (with-test-environment
+    (with-fake-sessions (one two three) (directory)
+      (say one "status-rich")
+      (let* ((name-and-state (lem-acp::session-name one))
+             (context (lem-acp::context-fragment one))
+             (tokens (lem-acp::turn-tokens-fragment one))
+             (trailer (lem-acp::global-status-trailer one))
+             (full (format nil "~A · ~A · ~A · ~A" name-and-state context tokens trailer))
+             (after-tokens (format nil "~A · ~A · ~A" name-and-state context trailer))
+             (after-context (format nil "~A · ~A" name-and-state trailer))
+             (bare name-and-state)
+             (steps (list full after-tokens after-context bare)))
+        (loop :for (bigger smaller) :on steps
+              :while smaller
+              :do (ok (equal bigger (lem-acp::global-status-text one (lem:string-width bigger))))
+                  (ok (equal smaller (lem-acp::global-status-text one (1- (lem:string-width bigger))))))
+        (ok (equal "" (lem-acp::global-status-text one (1- (lem:string-width bare)))))))))
+
+(deftest waiting-status-falls-back-when-the-global-element-has-no-room-for-its-own-name
+  (with-test-environment
+    (with-temporary-directory (directory)
+      ;; A name so long that even GLOBAL-STATUS's own name and state alone,
+      ;; with nothing else at all, do not fit: it must drop to "", not
+      ;; half-cut the name — and the plain wait-count mark must then still
+      ;; show in this window, or the question would go unmarked here too.
+      (let ((one (open-fake directory (make-string 200 :initial-element #\x))))
+        (unwind-protect
+             (progn
+               (lem-acp::send-prompt one "permission")
+               (run-events (asked-p one))
+               (with-marker-window (window)
+                 (ok (equal "" (lem-acp::global-status window)))
+                 (ok (search "1 agent waits" (lem-acp::waiting-status window)))))
+          (close-all one))))))
+
+(deftest global-status-off-switch
+  (with-test-environment
+    (with-fake-sessions (one) (directory)
+      (let ((lem-acp:*global-status* nil))
+        (with-marker-window (window)
+          (ok (equal "" (lem-acp::global-status window))))))))
 
 ;;; An agent that dies out of sight
 

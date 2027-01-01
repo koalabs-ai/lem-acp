@@ -100,6 +100,19 @@ The names of the folders where PROJECT is do not count for what is inside it."
   (inside-p (real-path (uiop:native-namestring (user-homedir-pathname)))
             directory))
 
+(defparameter *too-wide-legend*
+  (format nil "This is your home folder or above it, not one project: every file asks first.~%M-x acp-cd moves the conversation to a project.")
+  "Shown under the first line of a conversation whose folder is too wide,
+and again after M-x acp-cd to one that still is.")
+
+(defun real-directory-p (path)
+  "True when PATH is a real, existing directory. Checked with SB-POSIX:STAT
+on the string itself, never by reading it as a CL pathname (where '[', '*'
+or '?' are wild, not plain characters): the same care CHECK-REGULAR-FILE
+already takes for a file."
+  (let ((status (ignore-errors (sb-posix:stat path))))
+    (and status (= sb-posix:s-ifdir (logand sb-posix:s-ifmt (sb-posix:stat-mode status))))))
+
 (defun buffer-of-file (path)
   "The open buffer that visits the real PATH, or NIL."
   (find-if (lambda (buffer)

@@ -24,7 +24,7 @@
           t))
 
 (defsystem "lem-acp"
-  :version "0.3.0"
+  :version "0.4.0"
   :author "Miguel Valencia"
   :license "MIT"
   :description "Chat with coding agents in Lem through the Agent Client Protocol (ACP)"
@@ -39,12 +39,15 @@
                (:file "files")
                (:file "chat")
                (:file "review")
+               (:file "status")
                (:file "image")
                (:file "commands")
                (:file "start")
+               (:file "folder")
                (:file "sessions")
                (:file "context")
                (:file "render")
+               (:file "style")
                (:file "reading")))
 
 (defsystem "lem-acp/client"
@@ -67,6 +70,9 @@
                (:file "reading-test")
                (:file "start-test")
                (:file "sessions-test")
+               (:file "folder-test")
                (:file "context-test")
                (:file "review-test")
-               (:file "image-test")))
+               (:file "image-test")
+               (:file "status-test")
+               (:file "style-test")))

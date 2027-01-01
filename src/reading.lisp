@@ -661,6 +661,7 @@ touches, not its one-line summary."
 M-Return/C-j new line.  C-c C-c stops the agent.  C-c C-a answers its question.
 C-c C-o mode.  C-c C-s a setting.  C-c / a slash command.  M-p/M-n input history.
 C-c C-l the log.  C-c C-q ends it.  C-c C-t/C-c C-e one or every tool call.
+C-c C-y the agent's plan, for a few seconds.
 C-c C-n/C-c C-p next/previous item   C-c C-j u/U next/previous message of yours
 C-c C-j q/Q next/previous waiting question   C-c C-j f/l first/last item
 C-c C-f fold or unfold the item here   C-c C-j t fold every thought

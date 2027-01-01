@@ -137,6 +137,31 @@
                (string (code-char #x1F389))))
     (ok (equal (ref (lem-acp/client::parse-message "{\"a\":\"\\\\ud83c\"}") "a") "\\ud83c"))))
 
+(deftest id-from-raw-line-only-matches-an-unambiguous-genuine-response
+  ;; A request, ours or the agent's own, always has a "method" and must
+  ;; never be read as if it named a pending request of ours; neither should
+  ;; a plain log line that happens to contain literal text matching "id":,
+  ;; nor one whose own result has a second "id": of its own, inside it.
+  (ok (equal 7 (lem-acp/client::id-from-raw-line "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}")))
+  (ok (equal 7 (lem-acp/client::id-from-raw-line "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-1,\"message\":\"x\"}}")))
+  (ok (null (lem-acp/client::id-from-raw-line
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"fs/read_text_file\",\"params\":{}}")))
+  (ok (null (lem-acp/client::id-from-raw-line "Warning: request \"id\": 7 is still pending")))
+  (ok (null (lem-acp/client::id-from-raw-line "[1,2,3]")))
+  (testing "a second \"id\": inside the result makes the line too ambiguous to use"
+    (ok (null (lem-acp/client::id-from-raw-line
+              "{\"result\":{\"toolCall\":{\"id\":3},\"ok\":true},\"id\":4}")))))
+
+(deftest a-number-too-big-to-parse-fails-its-own-request-only
+  ;; No agent is known to send this; the parser still has to refuse the
+  ;; whole line (a float cannot hold it), and the request waiting for that
+  ;; line's own id must not simply hang forever. The line is still worth
+  ;; reading, so it goes to the log too, not only to the failed request.
+  (let ((turn (run-turn "huge-number")))
+    (ok (equal (getf turn :outcome) (list :error +internal-error+ "Could not read the agent's answer")))
+    (ok (eql (getf turn :exit) 0))
+    (ok (find-if (lambda (line) (search "inputTokens" line)) (getf turn :log)))))
+
 (deftest an-agent-that-leaves-a-program-running
   (let ((exit nil))
     (start-agent '("sh" "-c" "sleep 5 & exit 3")

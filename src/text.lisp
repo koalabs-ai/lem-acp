@@ -16,6 +16,14 @@
    :*image-tools*
    :*evaluation-timeout*
    :*test-timeout*
+   :*status-parts*
+   :*agent-own-facts*
+   :*agent-usage-kind*
+   :*global-status*
+   :status-summary
+   :*chat-look*
+   :*ascii-frame*
+   :*working-animation*
    ;; modes
    :acp-mode
    :*acp-mode-keymap*
@@ -25,6 +33,8 @@
    ;; modes
    :acp-review-mode
    :*acp-review-mode-keymap*
+   :acp-status-mode
+   :*acp-status-mode-keymap*
    ;; commands
    :acp
    :acp-new
@@ -63,6 +73,9 @@
    :acp-review-accept
    :acp-review-accept-all
    :acp-review-show-old
+   :acp-status
+   :acp-status-freeze
+   :acp-toggle-plan
    :acp-next-item
    :acp-previous-item
    :acp-next-user-message

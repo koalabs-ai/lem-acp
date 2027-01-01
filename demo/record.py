@@ -77,6 +77,36 @@ SCENES = {
         ("say", "M-x acp-doctor: is an agent ready to talk?"), ("wait", .8), ("keys", "M-x"), ("wait", .4),
         ("type", "acp-doctor"), ("wait", .4), ("keys", "Enter"),
         ("say", "It checks each one, and says what to do"), ("until", "Done."), ("wait", 3)],
+    "status": START + [
+        ("say", "The status line: model, effort, context, tokens, and cost"),
+        ("wait", .6), ("type", "how are we doing?"), ("wait", .4), ("keys", "Enter"),
+        ("until", "$0.45"), ("wait", 2),
+        ("say", "M-x acp-status: everything known, and where each fact came from"), ("wait", .5),
+        ("keys", "M-x"), ("wait", .3), ("type", "acp-status"), ("wait", .3), ("keys", "Enter"),
+        ("until", "Cost: $0.45"), ("wait", 3.5)],
+    "status-narrow": START + [
+        ("say", "At 80 columns: the model and the context stay; the rest leaves first"),
+        ("wait", .6), ("type", "how are we doing?"), ("wait", .4), ("keys", "Enter"),
+        ("until", "status line."), ("wait", 3)],
+    "global": START + [
+        ("say", "Ask something that takes a moment"), ("wait", .5), ("type", "fix it"), ("wait", .4),
+        ("keys", "Enter"),
+        ("say", "C-x o: a short status follows the conversation into the file it is editing"),
+        ("keys", "C-x", "o"),
+        ("until", "demo working"), ("wait", 2),
+        ("say", "It asks a question; the status says so from here too"),
+        ("until", "demo asks 1"), ("wait", 2.5)],
+    "style": START + [
+        ("keys", "C-x", "1"), ("wait", .3),  # only the chat: no side window, ever, for the plan
+        ("say", "The agent answers, plans, and asks before it runs a command"), ("wait", .5),
+        ("type", "show me the style demo"), ("wait", .4), ("keys", "Enter"),
+        ("until", "```cl"), ("wait", .6),
+        ("until", "Run the tests"), ("wait", .5),
+        ("say", "The plan stays in the status line; C-c C-y opens the whole thing"),
+        ("keys", "C-c", "C-y"), ("wait", 2.2),
+        ("until", "[1] Allow once"), ("wait", 1.5),
+        ("say", "Press 1 to allow it"), ("keys", "C-c", "C-a"), ("wait", .5), ("keys", "1"),
+        ("say", "The plan ticks off, and the agent finishes"), ("until", "Done."), ("wait", 2.5)],
     "reading": START + [
         ("say", "Four short turns"), ("wait", .3),
         ("type", "what does the loop do"), ("wait", .3), ("keys", "Enter"), ("until", "running total."),
@@ -103,12 +133,55 @@ SCENES = {
         ("type", "acp-new"), ("wait", 1.5), ("keys", "Enter"), ("until", "ready"), ("wait", .8),
         ("say", "M-x acp-list: every conversation on one screen"), ("wait", .5), ("keys", "M-x"), ("wait", .3),
         ("type", "acp-list"), ("wait", 1.5), ("keys", "Enter"), ("until", "needs an answer"), ("wait", 3)],
+    "working": START + [
+        ("keys", "C-x", "1"), ("wait", .3),  # only the chat: nothing else should move
+        ("say", "The status line shows the agent is working, while it is"), ("wait", .5),
+        ("type", "show me the working demo"), ("wait", .4), ("keys", "Enter"),
+        ("until", "working"), ("wait", 6.5),
+        ("until", "All good."), ("wait", 1.5)],
     "image": START + [
         ("say", "The agent asks the running Lisp; you say yes first"), ("wait", .5),
         ("type", "what is open?"), ("wait", .4), ("keys", "Enter"), ("until", "Evaluate this"),
         ("say", "Press 1 to run it once"), ("wait", 2.2), ("keys", "C-c", "C-a"), ("wait", .8), ("keys", "1"),
         ("say", "It asked the live Lem, not a copy of it"), ("until", "cart.py"), ("wait", 3)],
 }
+
+# The same "style" scene, once per value of *CHAT-LOOK*,
+# so the pictures can be put side by side. Every other scene keeps the look
+# of 0.3 (:plain) and a file name with no look in it.
+SCENE_LOOKS = {"style": ["plain", "bars", "cards"]}
+
+# The same "working" scene, once per value of
+# *WORKING-ANIMATION*, so the pictures can be put side by side. NIL and a
+# custom list are not recorded: nothing moves in the first, and there is no
+# one "the" custom style to show in the second.
+SCENE_ANIMATIONS = {"working": ["bar", "wave", "blink", "line"]}
+
+# A scene's own size, when the default 84x27 is not enough. "style" is the
+# chat alone and shows a whole exchange in its last frame, so it gets more
+# rows. "status" needs 148 columns for the whole status line, and more rows so
+# M-x acp-status, split below the chat, shows every fact; from about 150 on Lem
+# would split side by side instead. "status-narrow" is
+# deliberately narrow, to show what such a window keeps.
+SCENE_ROWS = {"style": 40, "status": 46}
+SCENE_COLS = {"style": 120, "status": 148, "status-narrow": 80}
+
+
+def folder_scene(shop, office):
+    """The "folder" scene needs two real paths made fresh for this recording
+    (SCENES is one static dict, built before any of those exist), so it is
+    built here instead of as a plain entry of SCENES."""
+    return [
+        ("say", "A scratch file in the home folder: not one project"), ("wait", 1.2),
+        ("say", "M-x acp: it asks first, instead of guessing"), ("wait", .5), ("keys", "M-x"), ("wait", .4),
+        ("type", "acp"), ("wait", .4), ("keys", "Enter"), ("until", "Folder for this conversation:"),
+        ("wait", 1.2), ("keys", "C-a"), ("keys", "C-k"), ("type", str(shop)), ("wait", .3), ("keys", "Enter"),
+        ("until", "ready"), ("wait", 1.2),
+        ("say", "M-x acp-cd moves the conversation to another folder"), ("wait", .6), ("keys", "M-x"),
+        ("wait", .3), ("type", "acp-cd"), ("wait", .4), ("keys", "Enter"), ("until", "New folder:"),
+        ("wait", .8), ("keys", "C-a"), ("keys", "C-k"), ("type", str(office)), ("wait", .3), ("keys", "Enter"),
+        ("until", "now in"), ("say", "A new session, same chat, under a clear line"), ("wait", 3),
+    ]
 
 # What the last frame of a scene must NOT still show: a key that fell through
 # as plain typing instead of running a command looks the same as a correct
@@ -128,7 +201,14 @@ def font(kind):
 
 REGULAR, BOLD = font("Regular"), font("Bold")
 CW, LH, PAD, BAR = REGULAR.getlength("M"), SIZE + 7, 16, 40
-WIDTH, HEIGHT = int(COLS * CW) + 2 * PAD, ROWS * LH + 2 * PAD + BAR
+
+
+def width(cols):
+    return int(cols * CW) + 2 * PAD
+
+
+def height(rows):
+    return rows * LH + 2 * PAD + BAR
 
 
 def xterm(n):
@@ -176,15 +256,16 @@ def cells(line):
             elif 100 <= c <= 107: bg = xterm(c - 92)
 
 
-def draw(screen, cursor, caption, theme):
+def draw(screen, cursor, caption, theme, rows=ROWS, cols=COLS):
     t = THEMES[theme]
-    image = Image.new("RGB", (WIDTH, HEIGHT), t["bg"])
+    w = width(cols)
+    image = Image.new("RGB", (w, height(rows)), t["bg"])
     d = ImageDraw.Draw(image)
-    d.rectangle([0, 0, WIDTH, BAR], fill=t["bar"])
+    d.rectangle([0, 0, w, BAR], fill=t["bar"])
     for i, color in enumerate([(255, 95, 86), (255, 189, 46), (39, 201, 63)]):
         d.ellipse([PAD + i * 24, 13, PAD + i * 24 + 13, 26], fill=color)
-    d.text(((WIDTH - BOLD.getlength(caption)) / 2 + 30, 8), caption, font=BOLD, fill=t["key"])
-    for row, line in enumerate(screen[:ROWS]):
+    d.text(((w - BOLD.getlength(caption)) / 2 + 30, 8), caption, font=BOLD, fill=t["key"])
+    for row, line in enumerate(screen[:rows]):
         y = BAR + PAD + row * LH
         for column, (char, fg, bg, bold, under, reverse) in enumerate(cells(line)):
             x = PAD + column * CW
@@ -204,21 +285,33 @@ def draw(screen, cursor, caption, theme):
     return image
 
 
-def record(scene, theme, lem, out):
+def record(scene, theme, lem, out, look=None, animation=None):
+    tag = f"{scene}-{look}" if look else f"{scene}-{animation}" if animation else scene
+    rows = SCENE_ROWS.get(scene, ROWS)
+    cols = SCENE_COLS.get(scene, COLS)
     work = Path(tempfile.mkdtemp(prefix="lem-acp-demo-"))
+    look_setting = f'(setf lem-acp:*chat-look* :{look})\n' if look and look != "plain" else ""
+    animation_setting = f'(setf lem-acp:*working-animation* :{animation})\n' if animation else ""
     (work / "init.lisp").write_text(f'''(asdf:load-asd #p"{ROOT}/lem-acp.asd")
 (asdf:load-system :lem-acp)
 (setf lem-acp:*agents* '(("demo" "python3" "{ROOT}/demo/agent.py")))
 (setf lem-acp:*image-tools* t)
-(load-theme "{THEMES[theme]['lem']}")
+{look_setting}{animation_setting}(load-theme "{THEMES[theme]['lem']}")
 ''')
     (work / "tmux.conf").write_text("set -g status off\nset -g default-terminal xterm-256color\n")
-    project = Path(f"/tmp/{scene}-{theme}/shop")
+    project = Path(f"/tmp/{tag}-{theme}/shop")
     shutil.rmtree(project.parent, ignore_errors=True)
     (project / ".git/hooks").mkdir(parents=True)
     (project / "cart.py").write_text(BROKEN)
     (project / "test_cart.py").write_text(TESTS)
-    tmux = ["tmux", "-L", f"lem-acp-{scene}-{theme}", "-f", str(work / "tmux.conf")]
+    home = office = None
+    if scene == "folder":
+        home, office = project.parent / "home", project.parent / "office"
+        home.mkdir(parents=True)
+        (home / "notes.txt").write_text("Nothing here yet.\n")
+        office.mkdir(parents=True)
+        (office / "notes.txt").write_text("Nothing here yet.\n")
+    tmux = ["tmux", "-L", f"lem-acp-{tag}-{theme}", "-f", str(work / "tmux.conf")]
 
     def run(*args):
         return subprocess.run([*tmux, *args], capture_output=True, text=True, check=True).stdout
@@ -243,17 +336,22 @@ def record(scene, theme, lem, out):
             time.sleep(.05)
 
     environment = {**os.environ, "LEM_HOME": f"{work}/", "COLORTERM": "truecolor"}
+    start_dir, start_file, ready_text = project, "cart.py", "def total"
+    if scene == "folder":
+        environment["HOME"] = str(home)
+        start_dir, start_file, ready_text = home, "notes.txt", "Nothing here yet."
     try:
-        subprocess.run([*tmux, "new-session", "-d", "-x", str(COLS), "-y", str(ROWS), "-c", str(project),
-                        f"{lem} -i ncurses cart.py"], env=environment, check=True)
-        run("resize-window", "-x", str(COLS), "-y", str(ROWS))
-        until("def total")
+        subprocess.run([*tmux, "new-session", "-d", "-x", str(cols), "-y", str(rows), "-c", str(start_dir),
+                        f"{lem} -i ncurses {start_file}"], env=environment, check=True)
+        run("resize-window", "-x", str(cols), "-y", str(rows))
+        until(ready_text)
         time.sleep(2)
         watcher = threading.Thread(target=watch)
         watcher.start()
         state["on"] = True
         try:
-            for kind, *rest in SCENES[scene]:
+            steps = folder_scene(project, office) if scene == "folder" else SCENES[scene]
+            for kind, *rest in steps:
                 if kind == "say": state["caption"] = rest[0]
                 elif kind == "keys": run("send-keys", *rest)
                 elif kind == "wait": time.sleep(rest[0])
@@ -280,10 +378,10 @@ def record(scene, theme, lem, out):
     previous = image = None
     for i, frame in enumerate(frames):
         if frame != previous:
-            image, previous = draw(*frame, theme), frame
+            image, previous = draw(*frame, theme, rows, cols), frame
         image.save(pictures / f"{i:05d}.png", compress_level=1)
-    image.save(out / f"{scene}-{theme}.png")
-    gif = out / f"{scene}-{theme}.gif"
+    image.save(out / f"{tag}-{theme}.png")
+    gif = out / f"{tag}-{theme}.gif"
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(FPS), "-i", str(pictures / "%05d.png"),
                     "-vf", "split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle",
                     str(gif)], check=True)
@@ -295,13 +393,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--lem", default="lem")
     parser.add_argument("--out", default=ROOT / "demo/out", type=Path)
-    parser.add_argument("--only", default=",".join(SCENES))
+    parser.add_argument("--only", default=",".join(list(SCENES) + ["folder"]))
     parser.add_argument("--themes", default="dark")
     options = parser.parse_args()
     options.out.mkdir(parents=True, exist_ok=True)
     for scene in options.only.split(","):
         for theme in options.themes.split(","):
-            record(scene, theme, options.lem, options.out)
+            for look in SCENE_LOOKS.get(scene, [None]):
+                for animation in SCENE_ANIMATIONS.get(scene, [None]):
+                    record(scene, theme, options.lem, options.out, look, animation)
 
 
 main()

@@ -1,5 +1,23 @@
 * Changelog
 
+** 0.4.0
+Update from 0.3: everything in your =init.lisp= works as before.
+
+New:
+- =lem-acp:*chat-look*= draws a conversation as =:bars= (a coloured bar in the margin for each speaker) or =:cards= (a rule with the speaker and the time for each part of a turn), with a frame around each permission question. =:plain= is the default. =lem-acp:*ascii-frame*= uses plain characters.
+- The modeline of the chat shows how full the context is (used, size, percentage and a small meter), and the plan with its step in progress.
+- =C-c C-y= shows the whole plan in a small popup.
+- =lem-acp:*working-animation*= picks the mark that moves while the agent works: =:bar= (the default), =:wave=, =:blink=, =:line= or your own frames. While a working conversation is on the screen it takes several percent of one processor core, and nothing while none is shown. =nil= turns it off.
+- The modeline also shows the effort, the tokens and the cost, as the agent sends them.
+- =M-x acp-status= (=C-c C-i=) shows everything lem-acp knows about the conversation, and what the agent's own program shows that the protocol does not carry.
+- A short status of one other open conversation follows you into every window that is not itself a chat, updated once a second; =lem-acp:*global-status*= turns it off.
+- =M-x acp= asks for the folder when the current buffer has none to offer: a scratch buffer, or one in your home folder. =M-x acp-in= always asks, offering the folders used recently.
+- =M-x acp-cd= moves a conversation already open to another folder.
+
+Changed:
+- The mark that moves while the agent works is a bar that fills and empties. =:line= gives a spinner of plain characters.
+- In the modeline, the parts are separated by =·=, the context comes after the mode, the model and the effort, and the time of a turn reads =0:12=.
+
 ** 0.3.0
 Update from 0.2: everything in your =init.lisp= works as before. =M-x acp= now goes to the conversation that is already open for the project, and finished tool calls fold to one line.
 

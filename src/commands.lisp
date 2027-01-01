@@ -30,16 +30,40 @@ Only the ones that are installed are shown.")
 (define-key *acp-mode-keymap* "C-c C-a" 'acp-answer)
 (define-key *acp-mode-keymap* "C-c C-o" 'acp-set-mode)
 (define-key *acp-mode-keymap* "C-c C-s" 'acp-set-option)
+(define-key *acp-mode-keymap* "C-c C-i" 'acp-status)
 (define-key *acp-mode-keymap* "C-c /" 'acp-insert-command)
 (define-key *acp-mode-keymap* "C-c C-l" 'acp-show-log)
 (define-key *acp-mode-keymap* "C-c C-t" 'acp-toggle-tool)
 (define-key *acp-mode-keymap* "C-c C-e" 'acp-toggle-tools)
+(define-key *acp-mode-keymap* "C-c C-y" 'acp-toggle-plan)
 (define-key *acp-mode-keymap* "C-c C-q" 'acp-quit)
+
+(defparameter *modeline-other-columns* 20
+  "A fixed guess at what Lem's own modeline takes beyond what
+MODELINE-BUDGET measures directly: the leading pad, the \"read-only\" or
+\"modified\" mark, the posline, the position, and a few columns of spacing
+between segments.")
+
+(defun modeline-budget (window)
+  "How many columns are left for the chat's own status text, once Lem's own
+modeline elements for WINDOW are accounted for: the buffer's name, its
+major mode's name, its minor modes', and the global waiting count,
+measured directly; the rest (posline, position, spacing) by
+*MODELINE-OTHER-COLUMNS*. An estimate, not exact: a long name can still
+leave the line too tight to show everything, the way a very narrow window
+does."
+  (let ((buffer (window-buffer window)))
+    (max 0 (- (window-width window)
+              (string-width (buffer-name buffer))
+              (string-width (mode-name (buffer-major-mode buffer)))
+              (minor-modes-width window)
+              (string-width (waiting-status window))
+              *modeline-other-columns*))))
 
 (defun modeline-status (window)
   (let ((session (buffer-session (window-buffer window))))
     (if session
-        (values (status-text session)
+        (values (status-text session (modeline-budget window))
                 (when (session-questions session) 'question-attribute))
         "")))
 
@@ -95,8 +119,12 @@ Only the ones that are installed are shown.")
 
 (defun project-directory ()
   "The project of the current buffer, or its own folder if there is none.
-Lem has FIND-ROOT, but without a project it gives a folder just below the home."
-  (let ((directory (uiop:ensure-directory-pathname (buffer-directory))))
+Lem has FIND-ROOT, but without a project it gives a folder just below the home.
+BUFFER-DIRECTORY is read with PARSE-NATIVE-NAMESTRING, never bare: a buffer
+whose own directory has '[', '*' or '?' in it (M-x acp-cd can give one) would
+otherwise have that read as a CL pathname wildcard, and every command that
+calls this one would fail with a backtrace instead of finding the project."
+  (let ((directory (uiop:ensure-directory-pathname (uiop:parse-native-namestring (buffer-directory)))))
     (uiop:native-namestring
      (loop :for parent := directory
              :then (uiop:pathname-parent-directory-pathname parent)
@@ -105,9 +133,8 @@ Lem has FIND-ROOT, but without a project it gives a folder just below the home."
              :return parent
            :finally (return directory)))))
 
-(defun start-conversation (start)
-  (let* ((directory (project-directory))
-         (agents (installed-agents)))
+(defun start-conversation (start &optional (directory (project-directory)))
+  (let ((agents (installed-agents)))
     (if (null agents)
         (show-install-help)
         (let* ((name (choose-agent directory agents))
@@ -117,21 +144,6 @@ Lem has FIND-ROOT, but without a project it gives a folder just below the home."
           (acp-mode)
           (buffer-end (current-point))
           (maybe-show-key-hint session)))))
-
-(define-command acp (new) (:universal-nil)
-  "Start a conversation with a coding agent about the current project.
-Switches to one that is already open for this project, unless NEW: with a
-prefix argument, or with M-x acp-new, it always starts one."
-  (let ((existing (and (not new)
-                       (find (project-directory) (open-sessions)
-                             :key #'session-directory :test #'equal))))
-    (if existing
-        (switch-to-window (pop-to-buffer (session-buffer existing)))
-        (start-conversation #'start-new))))
-
-(define-command acp-resume () ()
-  "Continue an old conversation about the current project."
-  (start-conversation #'start-old))
 
 (define-command acp-return () ()
   "Send the message, press the button under the cursor, or open a file
@@ -203,14 +215,33 @@ reference under it."
          id-key)))
 
 (defun choose-value (session option)
-  (change-option session (ref option "id")
-                 (choose-entry (format nil "~A: " (one-line (ref option "name")))
-                               (option-values option)
-                               "value")))
+  (let ((value (choose-entry (format nil "~A: " (one-line (ref option "name")))
+                             (option-values option) "value")))
+    ;; The model has its own method when there is no real config option for
+    ;; it (CHANGE-MODEL decides which): every other setting always does.
+    (if (equal "model" (ref option "category"))
+        (change-model session value t)
+        (change-option session (ref option "id") value t))))
 
 (defun need-ready (session)
   (when (member (session-state session) '(:starting :closed))
     (editor-error "The conversation is ~(~A~)" (session-state session))))
+
+(defun change-mode-by-id (session id)
+  "Change SESSION's mode to ID through session/set_mode, for an agent with
+only MODES, no \"mode\" config option. That method's own result confirms
+nothing: NOTE-MODE must be told, or the status line keeps the old mode."
+  (incf (session-settings-pending session))
+  (set-mode (session-agent session) (session-id session) id
+            (lambda (result)
+              (declare (ignore result))
+              (decf (session-settings-pending session))
+              (setf (session-mode session) id
+                    (session-chosen-mode session) id)
+              (note-mode session))
+            (lambda (code message data)
+              (decf (session-settings-pending session))
+              (funcall (on-error session "The change of mode") code message data))))
 
 (define-command acp-set-mode () ()
   "Change the mode of the agent, for example to ask before every edit."
@@ -220,12 +251,7 @@ reference under it."
     (cond (option
            (choose-value session option))
           ((session-modes session)
-           (let ((id (choose-entry "Mode: " (session-modes session) "id")))
-             (set-mode (session-agent session) (session-id session) id
-                       (lambda (result)
-                         (declare (ignore result))
-                         (setf (session-mode session) id))
-                       (on-error session "The change of mode"))))
+           (change-mode-by-id session (choose-entry "Mode: " (session-modes session) "id")))
           (t
            (editor-error "~A has no modes" (session-name session))))))
 
@@ -234,7 +260,8 @@ reference under it."
   (let* ((session (current-session))
          (options (progn
                     (need-ready session)
-                    (or (remove-if-not #'option-values (session-options session))
+                    (or (remove-if-not #'option-values
+                                       (adjoin-model-option session (session-options session)))
                         (editor-error "~A has no settings to change here" (session-name session)))))
          (id (choose-entry "Setting: " options "id")))
     (choose-value session (find id options :key (lambda (option) (ref option "id"))

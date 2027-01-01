@@ -489,32 +489,33 @@
                 5.0)))))))
 
 (deftest working-indicator-timing
-  ;; No real SLEEP here: the elapsed time is faked by moving
-  ;; the indicator's own start time back, which is deterministic and does not
-  ;; leave a real background timer running across a wait.
-  (with-session (session)
-    (testing "it stops once the buffer is not shown, which is always true here"
-      (lem-acp::send-prompt session "slow")
-      (run-events (lambda () (search "working" (lem-acp::status-text session))))
-      (lem-acp::tick-indicator (lem-acp::session-buffer session))
-      (ok (not (lem:buffer-value (lem-acp::session-buffer session) 'lem-acp::indicator)))
-      (lem-acp::cancel-turn session)
-      (run-events (state-p session :ready))))
+  ;; The one timer that every conversation shares runs once a turn has begun,
+  ;; and a tick after the turn is cancelled leaves none. A second turn counts its
+  ;; seconds from zero. No real SLEEP: the elapsed time is faked by moving
+  ;; SESSION-TURN-TIME back, which is deterministic and leaves no wait running.
+  ;; The global element is off: nothing but the chat's own window counts here.
+  (let ((lem-acp:*global-status* nil))
+    (with-session (session)
+      (testing "the shared timer stops once nothing is working"
+        (lem-acp::send-prompt session "slow")
+        (run-events (lambda () (search "working" (lem-acp::status-text session))))
+        (ok lem-acp::*working-timer*)
+        (lem-acp::cancel-turn session)
+        (run-events (state-p session :ready))
+        (lem-acp::tick-working-animation)
+        (ok (not lem-acp::*working-timer*)))))
   (with-session (session)
     ;; A turn that ends on its own (answering a question), not by cancelling it,
     ;; so a queued message is sent by SEND-WAITING, the ordinary path, not given
     ;; back to the user as CANCEL-TURN would do.
     (testing "the seconds start fresh on a second turn begun right after the first"
       (lem-acp::send-prompt session "permission")
-      (lem-acp::status-text session) ; working, no question yet: creates the indicator
-      (let ((indicator (lem:buffer-value (lem-acp::session-buffer session) 'lem-acp::indicator)))
-        (decf (lem-acp::indicator-start indicator) (* 5 internal-time-units-per-second)))
+      (decf (lem-acp::session-turn-time session) 5)
       (run-events (asked-p session))
       (lem-acp::send-prompt session "slow") ; queued: turn 1 is not over yet
       (answer-with session "Allow once") ; turn 1 ends on its own: the queue is sent, not returned
       (run-events (lambda () (= 2 (lem-acp::session-turn session))))
-      (ok (not (search "5s" (lem-acp::status-text session))))
-      (lem-acp::tick-indicator (lem-acp::session-buffer session)) ; stop it before the session closes
+      (ok (not (search "0:05" (lem-acp::status-text session))))
       (lem-acp::cancel-turn session)
       (run-events (state-p session :ready)))))
 
@@ -620,7 +621,7 @@
 
 (deftest settings
   (with-session (session)
-    (ok (search " ready, Ask, Small " (lem-acp::status-text session)))
+    (ok (search " ready · Ask · Small " (lem-acp::status-text session)))
     (lem-acp::change-option session "model" "m2")
     (run-events (lambda () (search "Large" (lem-acp::status-text session))))
     (testing "an agent with modes only among its settings"
@@ -628,9 +629,12 @@
             (lem-acp::session-options session)
             (list (object "id" "m" "name" "Mode" "category" "mode" "currentValue" "p"
                           "options" (list (object "value" "p" "name" "Plan")))))
-      (ok (search " ready, Plan " (lem-acp::status-text session))))
+      ;; STATUS-TEXT reads the cached :MODE fact, not these slots directly:
+      ;; a direct setf (as above) needs telling, the way a real update would.
+      (lem-acp::note-options session)
+      (ok (search " ready · Plan " (lem-acp::status-text session))))
     (say session "usage")
-    (ok (search "25% full" (lem-acp::status-text session))))
+    (ok (search "50/200 25%" (lem-acp::status-text session))))
   (testing "settings for new conversations"
     (let ((lem-acp:*options* '(("fake" ("model" . "m2")))))
       (with-session (session)
@@ -641,10 +645,10 @@
   (with-session (session)
     (lem-acp::send-prompt session "slow")
     (run-events (lambda () (search "working" (lem-acp::status-text session))))
-    (ok (search "s, " (lem-acp::status-text session)))
+    (ok (search "working" (lem-acp::status-text session)))
     (lem-acp::cancel-turn session)
     (run-events (state-p session :ready))
-    (ok (search " ready, " (lem-acp::status-text session)))))
+    (ok (search "ready" (lem-acp::status-text session)))))
 
 (deftest names-in-the-modeline
   (ok (equal (lem-acp::short-name "Provider / Model 5 (fast, new)") "Model 5"))
@@ -652,7 +656,7 @@
   (ok (= 24 (length (lem-acp::short-name (make-string 80 :initial-element #\x))))))
 
 (deftest completing-letter-by-letter
-  (let ((choices (list "codex" "claude" "gemini" "goose" "kimi" "opencode")))
+  (let ((choices (list "nimbus" "claude" "gemini" "goose" "kimi" "opencode")))
     (dolist (input '("" "o" "op" "ope"))
       (ok (member "opencode" (lem-acp::complete-choice input choices) :test #'equal))))
   (ok (equal '("Model" "Session Mode")

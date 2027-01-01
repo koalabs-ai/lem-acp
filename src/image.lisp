@@ -353,7 +353,7 @@ instead of ever growing past LIMIT characters."
   (cond ((equal method "initialize")
          (object "protocolVersion" (or (ref params "protocolVersion") "2025-06-18")
                  "capabilities" (object "tools" (object))
-                 "serverInfo" (object "name" "lem-acp-image" "version" "0.3.0")
+                 "serverInfo" (object "name" "lem-acp-image" "version" "0.4.0")
                  "instructions"
                  "Tools of the running Lem (Common Lisp). describe_symbol and find_symbols are read-only and answer at once. evaluate, macroexpand and run_tests each run code and always ask the user in the chat first, every time (except evaluate, which the user can tell to always run for the rest of the conversation); the answer can take a while, so wait for it instead of asking again."))
         ((equal method "ping") (object))

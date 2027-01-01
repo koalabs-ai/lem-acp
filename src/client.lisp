@@ -42,6 +42,7 @@
    :load-session
    :resume-session
    :set-option
+   :set-model
    :prompt
    :cancel
    :set-mode
@@ -305,6 +306,42 @@ They run where DISPATCH runs them, in the order the messages arrived."
           :do (add-to-log agent line))
     (ignore-errors (close stream))))
 
+(defun id-from-raw-line (line)
+  "The raw \"id\" field of LINE, read as plain text, for a line PARSE-MESSAGE
+could not read as JSON at all (for example, a number too big for a float:
+no agent is known to send this, but the parser does refuse the whole line).
+NIL unless LINE looks like a genuine response object: starts with \"{\",
+has a \"result\" or an \"error\", has no \"method\" — a request, ours or
+the agent's own, always has one, a response never does, and a plain log
+line can otherwise happen to contain literal text matching \"id\": —
+and, even then, has exactly one \"id\": in it: a result that itself
+carries a field of that name (a tool call's own id, inside \"result\")
+makes the line ambiguous, not a license to guess which one is the
+envelope's own."
+  (let ((trimmed (string-left-trim '(#\Space #\Tab) line)))
+    (when (and (plusp (length trimmed)) (char= #\{ (char trimmed 0))
+               (or (search "\"result\"" line) (search "\"error\"" line))
+               (not (search "\"method\"" line)))
+      (let ((from (search "\"id\":" line)))
+        (when (and from (not (search "\"id\":" line :start2 (+ from 5))))
+          (let ((end (position-if (lambda (c) (find c ",}")) line :start (+ from 5))))
+            (when end
+              (parse-integer (string-trim " \"" (subseq line (+ from 5) end)) :junk-allowed t))))))))
+
+(defun fail-unparsed (agent id)
+  "Like RECEIVE-RESPONSE, for a line that named a pending request's own ID
+but could not be read as JSON at all: that request would otherwise wait
+forever for an answer that is never going to come."
+  (let ((callbacks (bt2:with-lock-held ((agent-lock agent))
+                     (prog1 (gethash id (agent-pending agent))
+                       (remhash id (agent-pending agent))))))
+    (when callbacks
+      (destructuring-bind (on-result . on-error) callbacks
+        (declare (ignore on-result))
+        (dispatch agent
+                  (lambda ()
+                    (funcall on-error +internal-error+ "Could not read the agent's answer" nil)))))))
+
 (defun read-messages (agent)
   (let ((stream (uiop:process-info-output (agent-process agent))))
     (loop :for line := (read-line-or-nil stream)
@@ -313,9 +350,14 @@ They run where DISPATCH runs them, in the order the messages arrived."
               (let ((message (parse-message line)))
                 (if message
                     (receive agent message)
-                    ;; Some agents print banners or warnings here. Not fatal.
-                    (unless (string= "" (string-trim '(#\Space #\Tab #\Return) line))
-                      (add-to-log agent (subseq line 0 (min 1000 (length line))))))))
+                    (progn
+                      (let ((id (id-from-raw-line line)))
+                        (when id (fail-unparsed agent id)))
+                      ;; Some agents print banners or warnings here. Not fatal,
+                      ;; and logged regardless of whether it also named a
+                      ;; pending request: either can be true on its own.
+                      (when (string/= "" (string-trim '(#\Space #\Tab #\Return) line))
+                        (add-to-log agent (subseq line 0 (min 1000 (length line)))))))))
     (ignore-errors (close stream))
     (finish agent)))
 
@@ -525,6 +567,14 @@ ON-RESULT is called with the result, or ON-ERROR with (code message data)."
 (defun set-option (agent session-id option-id value on-result on-error)
   (request agent "session/set_config_option"
            (object "sessionId" session-id "configId" option-id "value" value)
+           on-result on-error))
+
+(defun set-model (agent session-id model-id on-result on-error)
+  "Change the model, for an agent that sends a \"models\" field instead of a
+model config option (none of which is in the published protocol): the
+method that goes with that field. Its own result confirms nothing useful."
+  (request agent "session/set_model"
+           (object "sessionId" session-id "modelId" model-id)
            on-result on-error))
 
 (defun authenticate (agent method-id on-result on-error)

@@ -18,7 +18,10 @@
                         :lem-acp/tests/reading-test
                         :lem-acp/tests/start-test
                         :lem-acp/tests/sessions-test
+                        :lem-acp/tests/folder-test
                         :lem-acp/tests/context-test
                         :lem-acp/tests/review-test
-                        :lem-acp/tests/image-test))
+                        :lem-acp/tests/image-test
+                        :lem-acp/tests/status-test
+                        :lem-acp/tests/style-test))
                0 1))

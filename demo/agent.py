@@ -69,6 +69,16 @@ def fix(cwd):
         say("Fixed, and the tests pass.")
 
 
+def status_demo(cwd):
+    """What a real agent sends about itself: enough to fill the status line
+    and M-x acp-status, without a real account. Returns the tokens of this
+    turn, for MAIN to put in the result of session/prompt."""
+    update("usage_update", used=24000, size=200000, cost={"amount": 0.45, "currency": "USD"})
+    update("session_info_update", title="Fix the shopping cart")
+    say("Model, effort, context and cost now show in the status line.")
+    return {"inputTokens": 1200, "outputTokens": 350, "totalTokens": 1550}
+
+
 def looks(cwd):
     say("Here is **bold**, *italic*, `inline code`, and a [link](https://agentclientprotocol.com).")
     time.sleep(0.3)
@@ -81,6 +91,59 @@ def looks(cwd):
     time.sleep(0.4)
     say("All good. Here it is as one block, coloured like Python:")
     say("\n\n```python\ndef total(prices):\n    return sum(prices)\n```\n")
+
+
+def style_demo(cwd):
+    """The "style" scene: a short answer with a heading, bold
+    text, a list and a code block, a plan of three steps, one tool call, one
+    permission question, the user's answer, then done. The same text, every
+    look, so the pictures can be put side by side."""
+    # One SAY call, not four: it sends each word with a trailing space, so
+    # the last word of one call leaks a leading space onto the first line
+    # of the next. Lisp, not Python: Lem's own language, its mode is never
+    # not loaded, so the block is coloured without opening a file first.
+    say("## Fix\n"
+        "The **loop** replaces instead of adding:\n"
+        "- read the file\n- edit it\n\n"
+        "```cl\n(defun double (x)\n  (* x 2))\n```\n")
+    update("usage_update", used=40, size=100)
+    time.sleep(0.3)
+    update("plan", entries=[{"content": "Read the file", "status": "completed"},
+                            {"content": "Edit it", "status": "in_progress"},
+                            {"content": "Run the tests", "status": "pending"}])
+    # Long enough for the recording to show C-c C-p's popup, over the plan,
+    # before the question arrives and must never be covered by it.
+    time.sleep(2.5)
+    call = {"toolCallId": "9", "title": "Run the tests", "kind": "execute",
+            "rawInput": {"command": "python3 -m unittest -q"}}
+    update("tool_call", status="pending", **call)
+    answer = ask("session/request_permission", toolCall=call, options=[
+        {"optionId": "yes", "name": "Allow once", "kind": "allow_once"},
+        {"optionId": "no", "name": "Reject", "kind": "reject_once"}])
+    if answer["result"]["outcome"].get("optionId") == "yes":
+        tool("9", status="completed",
+             content=[{"type": "content", "content": {"type": "text", "text": "3 passed"}}])
+        time.sleep(0.4)
+        update("plan", entries=[{"content": "Read the file", "status": "completed"},
+                                {"content": "Edit it", "status": "completed"},
+                                {"content": "Run the tests", "status": "completed"}])
+        say("Done.")
+
+
+def working_demo(cwd):
+    """The "working" scene: a short answer, about six
+    seconds of work with one tool call, then done. The same text, every
+    *working-animation* style, so the pictures can be put side by side."""
+    say("Checking the tests before changing anything.")
+    time.sleep(1.5)
+    call = {"toolCallId": "20", "title": "Run the tests", "kind": "execute",
+            "rawInput": {"command": "python3 -m unittest -q"}}
+    update("tool_call", status="pending", **call)
+    time.sleep(3.0)
+    tool("20", status="completed",
+         content=[{"type": "content", "content": {"type": "text", "text": "3 passed"}}])
+    time.sleep(1.5)
+    say("All good.")
 
 
 def reading(cwd, text):
@@ -143,11 +206,22 @@ def main():
         elif method == "session/new":
             cwd = message["params"]["cwd"]
             mcp_servers = message["params"].get("mcpServers", [])
-            send(id=number, result={"sessionId": "demo"})
+            send(id=number, result={"sessionId": "demo", "modes": {
+                "currentModeId": "build", "availableModes": [{"id": "build", "name": "Build"}]},
+                "configOptions": [
+                    {"id": "model", "category": "model", "currentValue": "glm",
+                     "options": [{"value": "glm", "name": "GLM-5.3 Flash"}]},
+                    {"id": "effort", "category": "thought_level", "currentValue": "low",
+                     "options": [{"value": "low", "name": "low"}]}]})
         elif method == "session/prompt":
             time.sleep(0.5)
+            usage = None
             text = " ".join(b.get("text", "") for b in message["params"]["prompt"])
-            if "does the loop do" in text or "is it wrong" in text or "is the fix" in text \
+            if "style" in text:
+                style_demo(cwd)
+            elif "working" in text:
+                working_demo(cwd)
+            elif "does the loop do" in text or "is it wrong" in text or "is the fix" in text \
                     or "thanks" in text:
                 reading(cwd, text)
             elif "hook" in text:
@@ -158,9 +232,14 @@ def main():
                 looks(cwd)
             elif "open" in text:
                 look()
+            elif "doing" in text:
+                usage = status_demo(cwd)
             else:
                 fix(cwd)
-            send(id=number, result={"stopReason": "end_turn"})
+            result = {"stopReason": "end_turn"}
+            if usage:
+                result["usage"] = usage
+            send(id=number, result=result)
 
 
 main()
